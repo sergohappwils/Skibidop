@@ -40,7 +40,7 @@ local ACCOUNTS_DIR = HUB_DIR .. "/accounts"
 local CACHE_DIR = HUB_DIR .. "/cache"
 local LOADER_SETTINGS_FILE = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json"
 local LOADER_SETTINGS_BAK = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json.bak"
-local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/YOUR_USERNAME/YOUR_REPO/refs/heads/main/"
+local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/sergohappwils/Skibidop/refs/heads/main/"
 
 local LOBBY_PLACES = {
     [15444929588] = true, -- GameLive Lobby
