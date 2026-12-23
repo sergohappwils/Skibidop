@@ -1136,15 +1136,20 @@ local function getUnitAbilityList(unitId)
     return (#out > 0) and out or nil
 end
 
-local function getUnitLevelSafe(u, existing)
-    local lvl = tonumber(u.Level)
-    if not lvl and u.ServerPart and typeof(u.ServerPart) == "Instance" then
-        lvl = tonumber(u.ServerPart:GetAttribute("UnitLevel"))
+local function getUnitXPAndUpgradeLevels(u, existing)
+    local upgLv = tonumber(u.Level) or (existing and existing.level) or 1
+    local xpLv = nil
+    local sp = u.ServerPart or u.ServerCopy
+    if sp and typeof(sp) == "Instance" then
+        xpLv = tonumber(sp:GetAttribute("UnitLevel"))
     end
-    if not lvl and u.Model and typeof(u.Model) == "Instance" then
-        lvl = tonumber(u.Model:GetAttribute("UnitLevel"))
+    if not xpLv and u.Model and typeof(u.Model) == "Instance" then
+        xpLv = tonumber(u.Model:GetAttribute("UnitLevel"))
     end
-    return lvl or (existing and existing.level) or 1
+    if not xpLv then
+        xpLv = (existing and existing.unitLevel) or tonumber(u.UnitLevel) or 1
+    end
+    return upgLv, xpLv, sp
 end
 
 local function syncExistingUnitsForAbilities()
@@ -1154,13 +1159,23 @@ local function syncExistingUnitsForAbilities()
             local uId = tostring(u.Name or u.NameID or u.ID or "")
             if uId ~= "" then
                 local existing = Hub.UIDToInfo[uid]
-                local lvl = getUnitLevelSafe(u, existing)
+                local upgLv, xpLv, sp = getUnitXPAndUpgradeLevels(u, existing)
                 if not existing then
                     local pos = (typeof(u.CFrame) == "CFrame" and u.CFrame.Position) or Vector3.zero
-                    Hub.UIDToInfo[uid] = { id = uId, level = lvl, slot = tonumber(u.Slot) or 1, pos = pos, rot = tonumber(u.Rotation) or 0 }
+                    Hub.UIDToInfo[uid] = {
+                        id = uId,
+                        level = upgLv,
+                        unitLevel = xpLv,
+                        serverPart = sp,
+                        slot = tonumber(u.Slot) or 1,
+                        pos = pos,
+                        rot = tonumber(u.Rotation) or 0,
+                    }
                 else
                     existing.id = uId
-                    existing.level = lvl
+                    existing.level = upgLv
+                    existing.unitLevel = xpLv
+                    existing.serverPart = sp
                 end
             end
         end
@@ -1185,12 +1200,12 @@ local function tickAutoAbilities()
         local abList = getUnitAbilityList(info.id)
         if abList then
             abUnits = abUnits + 1
-            local curLv = tonumber(info.level) or 1
+            local xpLv = tonumber(info.unitLevel) or 1
             local unitHasUnlocked = false
             local lowestMinLv = nil
             for _, ab in ipairs(abList) do
                 if not (Config.SkipPositionalAbilities and ab.positional) then
-                    if curLv >= ab.minLevel then
+                    if xpLv >= ab.minLevel then
                         unitHasUnlocked = true
                     elseif not lowestMinLv or ab.minLevel < lowestMinLv then
                         lowestMinLv = ab.minLevel
@@ -1200,7 +1215,7 @@ local function tickAutoAbilities()
             if unitHasUnlocked then
                 readyCount = readyCount + 1
             elseif lowestMinLv and lockHint == "" then
-                lockHint = string.format("%s Lv%d/%d", info.id, curLv, lowestMinLv)
+                lockHint = string.format("%s Lvl %d/%d", info.id, xpLv, lowestMinLv)
             end
         end
     end
@@ -1220,9 +1235,16 @@ local function tickAutoAbilities()
         if not isAlive() or not Config.AutoAbilities or Hub.Display.GameOver then break end
         local abList = getUnitAbilityList(info.id)
         if abList then
-            local curLv = tonumber(info.level) or 1
+            local xpLv = tonumber(info.unitLevel) or 1
+            local sp = info.serverPart
             for _, ab in ipairs(abList) do
-                if curLv >= ab.minLevel and not (Config.SkipPositionalAbilities and ab.positional) then
+                if xpLv >= ab.minLevel and not (Config.SkipPositionalAbilities and ab.positional) then
+                    local serverCd = 0
+                    local hasServerPart = (sp and typeof(sp) == "Instance" and sp.Parent ~= nil)
+                    if hasServerPart then
+                        serverCd = tonumber(sp:GetAttribute("AbilityCooldown" .. tostring(ab.index))) or 0
+                    end
+
                     local readyAt
                     if ab.globalCooldown then
                         readyAt = Hub.GlobalAbilityCooldowns[ab.id] or 0
@@ -1231,15 +1253,19 @@ local function tickAutoAbilities()
                         readyAt = (unitCds and unitCds[ab.index]) or 0
                     end
 
-                    if now >= readyAt then
+                    if serverCd <= 0 and now >= readyAt then
                         Hub.AbilityBusy = true
                         local ok, res = pcall(UseAbilityRF.InvokeServer, UseAbilityRF, uid, ab.index)
                         Hub.AbilityBusy = false
 
                         local cdSec = math.max(0.5, ab.cooldown / spd)
-                        local nextTime = (ok and res ~= false) and (os.clock() + cdSec) or (os.clock() + 2.0)
+                        local waitSec = hasServerPart and 1.5 or cdSec
+                        if not (ok and res ~= false) then
+                            waitSec = 2.0
+                        end
+                        local nextTime = os.clock() + waitSec
                         if ab.globalCooldown then
-                            Hub.GlobalAbilityCooldowns[ab.id] = nextTime
+                            Hub.GlobalAbilityCooldowns[ab.id] = os.clock() + ((ok and res ~= false) and cdSec or 2.0)
                         else
                             Hub.AbilityCooldowns[uid] = Hub.AbilityCooldowns[uid] or {}
                             Hub.AbilityCooldowns[uid][ab.index] = nextTime
@@ -1248,7 +1274,7 @@ local function tickAutoAbilities()
                         if ok and res ~= false then
                             Hub.AbilitiesUsed = Hub.AbilitiesUsed + 1
                             Hub.Display.AbilitiesUsed = Hub.AbilitiesUsed
-                            addLog(string.format("Ability: %s (%s Lv%d, %.0fs cd)", ab.name, info.id, curLv, cdSec))
+                            addLog(string.format("Ability: %s (%s Lvl %d)", ab.name, info.id, xpLv))
                         elseif (os.clock() - lastAbFailLogAt) >= 8.0 then
                             lastAbFailLogAt = os.clock()
                             addLog(string.format("Ability failed: %s (%s) -> %s", ab.name, info.id, tostring(res)))
