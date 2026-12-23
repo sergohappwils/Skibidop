@@ -205,6 +205,7 @@ local function armTeleportReloadIfEnabled(forceQueue)
         '    if cfg and (cfg.autoExecute == false or cfg.userUnloaded == true) then return end',
         '    if genv.__SKIBTD_LOADER_CLAIMED_DM == game then return end',
         '    genv.__SKIBTD_LOADER_CLAIMED_DM = game',
+        '    genv.__SKIBTD_QUEUE_RUN = true',
         '    local repo = (type(genv.SKIBTD_REPO_BASE) == "string" and genv.SKIBTD_REPO_BASE) or (cfg and type(cfg.repoBase) == "string" and cfg.repoBase) or "' .. escapedRepo .. '"',
         '    local compiledFn',
         '    if repo:match("^https?://") and not repo:find("YOUR_USERNAME", 1, true) then',
