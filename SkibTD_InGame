@@ -370,7 +370,12 @@ local Hub = {
     CurrentStepIndex = 0,
     NextUnitId = 1,
     LoadedMacroName = "default",
+    MacroDirty = false,
     MacroSteps = {},
+    MacroFileMeta = {},
+    SaveStatusMsg = "",
+    SaveStatusOk = true,
+    PendingNameBoxText = nil,
     UIDToStepId = {},
     StepIdToUID = {},
     StepIdToLevel = {},
@@ -787,88 +792,260 @@ local function findNearbyPlacePos(desiredPos)
 end
 
 -- Macro Files
+local function trimString(s)
+    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
 local function sanitizeName(name)
-    local s = tostring(name or "default"):gsub("[^%w%-%_]", "_"):gsub("^_+", ""):gsub("_+$", "")
-    return s ~= "" and s or "default"
+    local t = trimString(name)
+    if t == "" then
+        return ""
+    end
+    local s = t:gsub("[^%w%-%_]", "_"):gsub("_+", "_"):gsub("^_+", ""):gsub("_+$", "")
+    return s
+end
+
+local function setSaveStatus(msg, isOk)
+    Hub.SaveStatusMsg = tostring(msg or "")
+    Hub.SaveStatusOk = (isOk ~= false)
+    Hub.UIDirty = true
+end
+
+local function computeNextUnitId(steps)
+    local maxId = 0
+    if type(steps) == "table" then
+        for _, st in ipairs(steps) do
+            local u = tonumber(st and st.unit)
+            if u and u > maxId then
+                maxId = u
+            end
+        end
+    end
+    return maxId + 1
 end
 
 local function macroPath(name)
     return MACRO_DIR .. "/" .. sanitizeName(name) .. ".json"
 end
 
+local function findCanonicalMacroName(name)
+    local clean = sanitizeName(name)
+    if clean == "" then return "" end
+    local low = clean:lower()
+    for _, existing in ipairs(Hub.MacroFilesCache) do
+        if existing:lower() == low then
+            return existing
+        end
+    end
+    return clean
+end
+
 local function refreshMacroFilesCache()
     ensureDir(MACRO_DIR)
     table.clear(Hub.MacroFilesCache)
+    table.clear(Hub.MacroFileMeta)
     if type(listfiles) == "function" then
         local ok, files = pcall(listfiles, MACRO_DIR)
         if ok and type(files) == "table" then
             for _, p in ipairs(files) do
                 local base = tostring(p):match("([^/\\]+)%.json$")
-                if base then table.insert(Hub.MacroFilesCache, base) end
+                if base and base ~= "" then
+                    table.insert(Hub.MacroFilesCache, base)
+                    local raw = safeReadFile(MACRO_DIR .. "/" .. base .. ".json")
+                    if raw then
+                        local okD, dec = pcall(HttpService.JSONDecode, HttpService, raw)
+                        if okD and type(dec) == "table" and type(dec.steps) == "table" then
+                            Hub.MacroFileMeta[base] = #dec.steps
+                        else
+                            Hub.MacroFileMeta[base] = -1
+                        end
+                    end
+                end
             end
-            table.sort(Hub.MacroFilesCache)
+            table.sort(Hub.MacroFilesCache, function(a, b)
+                return a:lower() < b:lower()
+            end)
         end
     end
     Hub.FilesDirty = true
 end
 
+local function startNewMacro(silent)
+    if Hub.Playing then
+        Hub.Playing = false
+        Hub.PlayToken = Hub.PlayToken + 1
+        Hub.CurrentStepIndex = 0
+        Hub.ExpectingSpawn = false
+    end
+    Hub.Recording = false
+    table.clear(Hub.MacroSteps)
+    table.clear(Hub.UIDToStepId)
+    table.clear(Hub.StepIdToUID)
+    table.clear(Hub.StepIdToLevel)
+    table.clear(Hub.StepIdToUnitName)
+    table.clear(Hub.SkippedSteps)
+    Hub.NextUnitId = 1
+    Hub.MatchStartTime = nil
+    Hub.LoadedMacroName = "unsaved"
+    Hub.MacroDirty = false
+    Hub.PendingNameBoxText = ""
+    if not silent then
+        setSaveStatus("New empty macro — press Record, then type a name & Save.", true)
+        addLog("Started new empty macro (unit IDs reset to #1).")
+    end
+    Hub.StepsDirty = true
+    Hub.FilesDirty = true
+    Hub.UIDirty = true
+end
+
 local function saveMacro(name)
-    local clean = sanitizeName(name)
-    Hub.LoadedMacroName = clean
-    Config.LastMacroName = clean
-    saveConfig()
+    local rawName = trimString(name)
+    local clean = findCanonicalMacroName(rawName)
+    if clean == "" then
+        setSaveStatus("Enter a macro name first (e.g. Story5).", false)
+        addLog("Save blocked: enter a macro name first.")
+        return false
+    end
+    if #Hub.MacroSteps == 0 then
+        setSaveStatus("0 steps recorded — nothing to save.", false)
+        addLog("Save blocked: macro has 0 steps.")
+        return false
+    end
+
+    local stepsCopy = {}
+    for i, st in ipairs(Hub.MacroSteps) do
+        stepsCopy[i] = st
+    end
     local payload = {
         version = 1,
         game = "SkibidiTD",
-        steps = Hub.MacroSteps,
+        name = clean,
+        savedAt = os.date("%Y-%m-%d %H:%M:%S"),
+        steps = stepsCopy,
     }
     local ok, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
-    if not ok then
-        addLog("Failed to encode macro.")
+    if not ok or type(encoded) ~= "string" then
+        setSaveStatus("Failed to encode macro JSON.", false)
+        addLog("Failed to encode macro: " .. clean)
         return false
     end
-    if atomicWriteFile(macroPath(clean), encoded) then
-        addLog(string.format("Saved '%s' (%d steps)", clean, #Hub.MacroSteps))
-        refreshMacroFilesCache()
-        Hub.UIDirty = true
-        return true
+
+    local targetPath = macroPath(clean)
+    local wrote = atomicWriteFile(targetPath, encoded)
+    if not wrote then
+        setSaveStatus("Write failed for '" .. clean .. "'.", false)
+        addLog("Save failed (write error): " .. clean)
+        return false
     end
-    return false
+
+    -- Read-back verification so UI never claims a fake save
+    local verifyRaw = safeReadFile(targetPath)
+    local okV, decV = false, nil
+    if verifyRaw then
+        okV, decV = pcall(HttpService.JSONDecode, HttpService, verifyRaw)
+    end
+    if not (okV and type(decV) == "table" and type(decV.steps) == "table" and #decV.steps == #stepsCopy) then
+        setSaveStatus("Verify failed for '" .. clean .. "' — try again.", false)
+        addLog("Save verify failed: " .. clean)
+        return false
+    end
+
+    Hub.LoadedMacroName = clean
+    Config.LastMacroName = clean
+    Hub.MacroDirty = false
+    Hub.PendingNameBoxText = clean
+    saveConfig()
+    refreshMacroFilesCache()
+    local msg = string.format("Saved '%s' (%d steps)", clean, #stepsCopy)
+    setSaveStatus(msg, true)
+    addLog(msg)
+    return true
 end
 
 local function loadMacro(name, silent)
-    local clean = sanitizeName(name)
+    local rawName = trimString(name)
+    if rawName == "" then
+        if not silent then
+            setSaveStatus("Enter or pick a macro name to load.", false)
+            addLog("Load blocked: empty macro name.")
+        end
+        return false
+    end
+    local clean = findCanonicalMacroName(rawName)
     local raw = safeReadFile(macroPath(clean))
     if not raw then
-        if not silent then addLog("Macro not found: " .. clean) end
+        if not silent then
+            setSaveStatus("Macro not found: '" .. clean .. "'.", false)
+            addLog("Macro not found: " .. clean)
+        end
         return false
     end
     local ok, dec = pcall(HttpService.JSONDecode, HttpService, raw)
     if not ok or type(dec) ~= "table" or type(dec.steps) ~= "table" then
+        if not silent then
+            setSaveStatus("Invalid JSON in '" .. clean .. "'.", false)
+        end
         addLog("Invalid macro JSON: " .. clean)
         return false
     end
+
+    -- Stop active playback/recording before swapping steps so IDs never corrupt
+    if Hub.Playing then
+        Hub.Playing = false
+        Hub.PlayToken = Hub.PlayToken + 1
+        Hub.CurrentStepIndex = 0
+        Hub.ExpectingSpawn = false
+    end
+    Hub.Recording = false
+    table.clear(Hub.UIDToStepId)
+    table.clear(Hub.StepIdToUID)
+    table.clear(Hub.StepIdToLevel)
+    table.clear(Hub.StepIdToUnitName)
+    table.clear(Hub.SkippedSteps)
+
+    local loadedSteps = {}
+    for i, st in ipairs(dec.steps) do
+        loadedSteps[i] = st
+    end
+    Hub.MacroSteps = loadedSteps
+    Hub.NextUnitId = computeNextUnitId(loadedSteps)
     Hub.LoadedMacroName = clean
     Config.LastMacroName = clean
-    Hub.MacroSteps = dec.steps
+    Hub.MacroDirty = false
+    Hub.PendingNameBoxText = clean
     saveConfig()
-    addLog(string.format("Loaded '%s' (%d steps)", clean, #Hub.MacroSteps))
+    local msg = string.format("Loaded '%s' (%d steps)", clean, #loadedSteps)
+    setSaveStatus(msg, true)
+    addLog(msg)
     Hub.StepsDirty = true
+    Hub.FilesDirty = true
     Hub.UIDirty = true
     return true
 end
 
 local function deleteMacro(name)
-    local clean = sanitizeName(name)
-    if type(delfile) ~= "function" then return false end
+    local clean = findCanonicalMacroName(name)
+    if clean == "" then return false end
+    if type(delfile) ~= "function" then
+        setSaveStatus("Executor has no delfile().", false)
+        return false
+    end
     local p = macroPath(clean)
     local okE, ex = pcall(isfile, p)
     if okE and ex then
         pcall(delfile, p)
+        if Hub.LoadedMacroName == clean then
+            Hub.LoadedMacroName = "unsaved"
+            Config.LastMacroName = ""
+            Hub.MacroDirty = (#Hub.MacroSteps > 0)
+            saveConfig()
+        end
+        setSaveStatus("Deleted '" .. clean .. "'.", true)
         addLog("Deleted macro: " .. clean)
         refreshMacroFilesCache()
         return true
     end
+    setSaveStatus("File not found: '" .. clean .. "'.", false)
     return false
 end
 
@@ -935,6 +1112,7 @@ local function bindUnitEvents()
                     cost = getPlaceCost(uId),
                 })
                 addLog(string.format("Rec: Place #%d %s (W%d)", stepId, uId, math.max(1, Hub.Display.Wave)))
+                Hub.MacroDirty = true
                 Hub.StepsDirty = true
                 Hub.UIDirty = true
             end
@@ -967,6 +1145,7 @@ local function bindUnitEvents()
                     cost = getUpgradeCost(uId, newLvl - 1) or 0,
                 })
                 addLog(string.format("Rec: Upgrade #%d -> Lv%d (W%d)", stepId, newLvl, math.max(1, Hub.Display.Wave)))
+                Hub.MacroDirty = true
                 Hub.StepsDirty = true
                 Hub.UIDirty = true
             end
@@ -1024,6 +1203,7 @@ local function bindUnitEvents()
                     time = sellTime,
                 })
                 addLog(string.format("Rec: Sell #%d (W%d @ %.1fs)", stepId, sellWave, sellTime))
+                Hub.MacroDirty = true
                 Hub.StepsDirty = true
                 Hub.UIDirty = true
             end)
@@ -1046,6 +1226,7 @@ local function bindUnitEvents()
                     time = math.floor(getMatchElapsed() * 100 + 0.5) / 100,
                 })
                 addLog(string.format("Rec: Target #%d -> %s", stepId, tostring(modeVal)))
+                Hub.MacroDirty = true
                 Hub.StepsDirty = true
                 Hub.UIDirty = true
             end
@@ -2330,20 +2511,26 @@ trackConn(RecBtn.MouseButton1Click:Connect(function()
     if Hub.Playing then stopPlayback("Switched to Record") end
     Hub.Recording = not Hub.Recording
     if Hub.Recording then
-        if not Hub.MatchStartTime then Hub.MatchStartTime = os.clock() end
-        addLog("Recording started (" .. tostring(#Hub.MacroSteps) .. " base steps)")
+        if #Hub.MacroSteps == 0 then
+            table.clear(Hub.UIDToStepId)
+            table.clear(Hub.StepIdToUID)
+            table.clear(Hub.StepIdToLevel)
+            table.clear(Hub.StepIdToUnitName)
+            Hub.NextUnitId = 1
+            Hub.MatchStartTime = os.clock()
+            addLog("Recording new macro (from #1)")
+        else
+            Hub.NextUnitId = computeNextUnitId(Hub.MacroSteps)
+            if not Hub.MatchStartTime then Hub.MatchStartTime = os.clock() end
+            addLog(string.format("Recording appended onto '%s' (next #%d) — use Clear/New for fresh macro", Hub.LoadedMacroName, Hub.NextUnitId))
+        end
     else
         addLog("Recording stopped (" .. tostring(#Hub.MacroSteps) .. " steps)")
     end
     Hub.UIDirty = true
 end))
 trackConn(ClearMacroBtn.MouseButton1Click:Connect(function()
-    stopPlayback("Cleared")
-    table.clear(Hub.MacroSteps)
-    Hub.NextUnitId = 1
-    addLog("Cleared macro steps.")
-    Hub.StepsDirty = true
-    Hub.UIDirty = true
+    startNewMacro(false)
 end))
 
 local MOpts = createCard(MacroPage, "Playback")
@@ -2351,8 +2538,10 @@ addCycleRow(MOpts, "Timing", TIMING_MODES, Config.TimingMode, function(v)
     Config.TimingMode = v; saveConfig(); addLog("Timing -> " .. v)
 end)
 addCheckRow(MOpts, "Auto Play", Config.AutoPlayMacro, function(s)
-    Config.AutoPlayMacro = s; saveConfig()
-    if s then Hub.AutoPlayAttemptedRound = false end
+    Config.AutoPlayMacro = (s == true)
+    saveConfig()
+    if Config.AutoPlayMacro then Hub.AutoPlayAttemptedRound = false end
+    addLog("Auto Play -> " .. (Config.AutoPlayMacro and "ON" or "OFF"))
 end, C.Green)
 addCheckRow(MOpts, "Skip Missing Units", Config.SkipMissingUnits, function(s)
     Config.SkipMissingUnits = s; saveConfig()
@@ -2534,9 +2723,9 @@ NameBox.BackgroundColor3 = C.Row
 NameBox.Font = Enum.Font.GothamMedium
 NameBox.TextSize = 12
 NameBox.TextColor3 = C.Text
-NameBox.PlaceholderText = "Macro name"
+NameBox.PlaceholderText = "Type macro name (e.g. Story5)"
 NameBox.ClearTextOnFocus = false
-NameBox.Text = Hub.LoadedMacroName
+NameBox.Text = (Hub.LoadedMacroName ~= "unsaved") and Hub.LoadedMacroName or ""
 NameBox.Parent = FilesCard
 addCorner(NameBox, 5)
 addStroke(NameBox, C.Stroke, 1)
@@ -2547,15 +2736,19 @@ FBtnRow.BackgroundTransparency = 1
 FBtnRow.Parent = FilesCard
 local FBtnLay = Instance.new("UIListLayout")
 FBtnLay.FillDirection = Enum.FillDirection.Horizontal
-FBtnLay.Padding = UDim.new(0, 6)
+FBtnLay.Padding = UDim.new(0, 5)
 FBtnLay.Parent = FBtnRow
 for _, def in ipairs({
     { L = "Save", C = Color3.fromRGB(28, 108, 74), F = function() saveMacro(NameBox.Text) end },
-    { L = "Load", C = C.Row, F = function() loadMacro(NameBox.Text, false) end },
-    { L = "Refresh", C = C.Row, F = function() refreshMacroFilesCache() end },
+    { L = "Load", C = Color3.fromRGB(28, 62, 104), F = function() loadMacro(NameBox.Text, false) end },
+    { L = "New", C = Color3.fromRGB(78, 56, 22), F = function() startNewMacro(false) end },
+    { L = "Refresh", C = C.Row, F = function()
+        refreshMacroFilesCache()
+        setSaveStatus(string.format("Found %d saved macro(s).", #Hub.MacroFilesCache), true)
+    end },
 }) do
     local b = Instance.new("TextButton")
-    b.Size = UDim2.new(1 / 3, -4, 1, 0)
+    b.Size = UDim2.new(0.25, -4, 1, 0)
     b.BackgroundColor3 = def.C
     b.Font = Enum.Font.GothamBold
     b.TextSize = 11
@@ -2567,8 +2760,19 @@ for _, def in ipairs({
     trackConn(b.MouseButton1Click:Connect(def.F))
 end
 
+local SaveStatusLbl = Instance.new("TextLabel")
+SaveStatusLbl.Size = UDim2.new(1, 0, 0, 16)
+SaveStatusLbl.BackgroundTransparency = 1
+SaveStatusLbl.Font = Enum.Font.Gotham
+SaveStatusLbl.TextSize = 10
+SaveStatusLbl.TextColor3 = C.Sub
+SaveStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+SaveStatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+SaveStatusLbl.Text = "Type a name and click Save"
+SaveStatusLbl.Parent = FilesCard
+
 local FilesScroll = Instance.new("ScrollingFrame")
-FilesScroll.Size = UDim2.new(1, 0, 0, 88)
+FilesScroll.Size = UDim2.new(1, 0, 0, 96)
 FilesScroll.BackgroundColor3 = C.Bg
 FilesScroll.BorderSizePixel = 0
 FilesScroll.ScrollBarThickness = 3
@@ -2710,6 +2914,8 @@ function UI.RefreshSteps()
         addCorner(del, 3)
         trackConn(del.MouseButton1Click:Connect(function()
             table.remove(Hub.MacroSteps, i)
+            Hub.MacroDirty = true
+            Hub.NextUnitId = computeNextUnitId(Hub.MacroSteps)
             Hub.StepsDirty = true; Hub.UIDirty = true
         end))
     end
@@ -2731,22 +2937,34 @@ function UI.RefreshFiles()
         return
     end
     for i, nm in ipairs(Hub.MacroFilesCache) do
+        local isCurrent = (nm == Hub.LoadedMacroName)
+        local stepCount = Hub.MacroFileMeta[nm]
         local row = Instance.new("Frame")
         row.LayoutOrder = i
-        row.Size = UDim2.new(1, -4, 0, 24)
-        row.BackgroundColor3 = (nm == Hub.LoadedMacroName) and Color3.fromRGB(28, 52, 92) or C.Row
+        row.Size = UDim2.new(1, -4, 0, 26)
+        row.BackgroundColor3 = isCurrent and Color3.fromRGB(28, 52, 92) or C.Row
         row.Parent = FilesScroll
         addCorner(row, 4)
-        local lbl = Instance.new("TextLabel")
-        lbl.Size = UDim2.new(1, -90, 1, 0)
-        lbl.Position = UDim2.fromOffset(8, 0)
-        lbl.BackgroundTransparency = 1
-        lbl.Font = Enum.Font.GothamMedium
-        lbl.TextSize = 11
-        lbl.TextColor3 = C.Text
-        lbl.TextXAlignment = Enum.TextXAlignment.Left
-        lbl.Text = nm
-        lbl.Parent = row
+        if isCurrent then
+            addStroke(row, C.Accent, 1)
+        end
+        local nameBtn = Instance.new("TextButton")
+        nameBtn.Size = UDim2.new(1, -90, 1, 0)
+        nameBtn.Position = UDim2.fromOffset(8, 0)
+        nameBtn.BackgroundTransparency = 1
+        nameBtn.Font = Enum.Font.GothamMedium
+        nameBtn.TextSize = 11
+        nameBtn.TextColor3 = isCurrent and Color3.new(1, 1, 1) or C.Text
+        nameBtn.TextXAlignment = Enum.TextXAlignment.Left
+        nameBtn.TextTruncate = Enum.TextTruncate.AtEnd
+        if stepCount == -1 then
+            nameBtn.Text = nm .. " (bad json)"
+        elseif type(stepCount) == "number" then
+            nameBtn.Text = string.format("%s (%d steps)", nm, stepCount)
+        else
+            nameBtn.Text = nm
+        end
+        nameBtn.Parent = row
         local lb = Instance.new("TextButton")
         lb.Size = UDim2.fromOffset(42, 18)
         lb.Position = UDim2.new(1, -84, 0.5, -9)
@@ -2767,7 +2985,14 @@ function UI.RefreshFiles()
         db.Text = "Del"
         db.Parent = row
         addCorner(db, 3)
-        trackConn(lb.MouseButton1Click:Connect(function() NameBox.Text = nm; loadMacro(nm, false) end))
+        trackConn(nameBtn.MouseButton1Click:Connect(function()
+            NameBox.Text = nm
+            setSaveStatus("Selected '" .. nm .. "' — click Load or Save to overwrite.", true)
+        end))
+        trackConn(lb.MouseButton1Click:Connect(function()
+            NameBox.Text = nm
+            loadMacro(nm, false)
+        end))
         trackConn(db.MouseButton1Click:Connect(function() deleteMacro(nm) end))
     end
 end
@@ -2777,7 +3002,24 @@ function UI.RefreshAll()
     local d = Hub.Display
     LivePill.Text = string.format("W%d/%s  |  %sx  |  $%s", d.Wave, d.TotalWaves, tostring(d.Speed), formatCash(d.Money))
     local st = Hub.Playing and string.format("Play %d/%d", Hub.CurrentStepIndex, #Hub.MacroSteps) or (Hub.Recording and "Rec" or "Idle")
-    MacroInfo.Text = string.format("%s  |  %d steps  |  %s", Hub.LoadedMacroName, #Hub.MacroSteps, st)
+    local dirtyMark = Hub.MacroDirty and "*" or ""
+    MacroInfo.Text = string.format("%s%s  |  %d steps  |  %s", Hub.LoadedMacroName, dirtyMark, #Hub.MacroSteps, st)
+    if Hub.PendingNameBoxText ~= nil then
+        NameBox.Text = Hub.PendingNameBoxText
+        Hub.PendingNameBoxText = nil
+    end
+    if SaveStatusLbl then
+        if Hub.MacroDirty and Hub.SaveStatusOk then
+            SaveStatusLbl.Text = string.format("Unsaved changes (%d steps) — click Save", #Hub.MacroSteps)
+            SaveStatusLbl.TextColor3 = C.Amber
+        elseif Hub.SaveStatusMsg ~= "" then
+            SaveStatusLbl.Text = Hub.SaveStatusMsg
+            SaveStatusLbl.TextColor3 = Hub.SaveStatusOk and C.Green or Color3.fromRGB(252, 140, 140)
+        else
+            SaveStatusLbl.Text = string.format("Active: %s (%d steps)", Hub.LoadedMacroName, #Hub.MacroSteps)
+            SaveStatusLbl.TextColor3 = C.Sub
+        end
+    end
     MiniPill.Text = string.format("W%d/%s  |  $%s  |  %s", d.Wave, d.TotalWaves, formatCash(d.Money), st)
     PlayBtn.Text = Hub.Playing and "Stop" or "Play"
     PlayBtn.BackgroundColor3 = Hub.Playing and Color3.fromRGB(122, 34, 38) or Color3.fromRGB(28, 108, 74)
@@ -2875,7 +3117,7 @@ end)
 spawnTracked(function()
     loadMacro(Config.LastMacroName, true)
     refreshMacroFilesCache()
-    addLog(string.format("Ready (%s | %d steps | Mode: %s)", ACCOUNT_NAME, #Hub.MacroSteps, Config.TimingMode))
+    addLog(string.format("Ready (%s | %d steps | Mode: %s | AutoPlay: %s)", ACCOUNT_NAME, #Hub.MacroSteps, Config.TimingMode, Config.AutoPlayMacro and "ON" or "OFF"))
 
     local wasActive, prevWave = false, 0
     local lastAfk, lastFps, lastSpeed = os.clock(), os.clock(), 0
@@ -2930,7 +3172,7 @@ spawnTracked(function()
                 Hub.AutoPlayAttemptedRound = false
             end
 
-            if activeNow and Config.AutoPlayMacro and not Hub.AutoPlayAttemptedRound and #Hub.MacroSteps > 0 and not Hub.Playing and not Hub.Recording then
+            if activeNow and Config.AutoPlayMacro == true and not Hub.AutoPlayAttemptedRound and #Hub.MacroSteps > 0 and not Hub.Playing and not Hub.Recording then
                 Hub.AutoPlayAttemptedRound = true
                 addLog("Match started — auto-playing macro.")
                 startPlayback()
