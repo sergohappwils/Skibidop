@@ -1,0 +1,365 @@
+--[[
+    Skibidi Tower Defense — Local & GitHub Place Router (Loader)
+    Universe: 5329077236 (GameLive)
+    Places (verified from ReplicatedStorage.Index.PlaceIDS):
+      - Lobby   : 15444929588 -> SkibTD_Lobby.txt
+      - Game    : 16158315163 -> (arms teleport reload for return to Lobby)
+      - AFK     : 15447279205 -> (arms teleport reload for return to Lobby)
+      - Trading : 15475435958 -> (arms teleport reload for return to Lobby)
+
+    Optional GitHub setup:
+      Set getgenv().SKIBTD_REPO_BASE = "https://raw.githubusercontent.com/<user>/<repo>/refs/heads/main/"
+      (must end with "/") before running. If unset/offline, Loader reads local workspace files automatically.
+]]
+
+local ENV = (getgenv and getgenv()) or _G
+
+if not game:IsLoaded() then
+    pcall(function()
+        game.Loaded:Wait()
+    end)
+end
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
+
+local t0 = os.clock()
+while not Players.LocalPlayer and (os.clock() - t0) < 25 do
+    task.wait(0.15)
+end
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    return
+end
+
+local ACCOUNT_ID = tostring(LocalPlayer.UserId)
+local HUB_DIR = "SkibTD_Hub"
+local ACCOUNTS_DIR = HUB_DIR .. "/accounts"
+local CACHE_DIR = HUB_DIR .. "/cache"
+local LOADER_SETTINGS_FILE = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json"
+local LOADER_SETTINGS_BAK = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json.bak"
+local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/YOUR_USERNAME/YOUR_REPO/refs/heads/main/"
+
+local LOBBY_PLACES = {
+    [15444929588] = true, -- GameLive Lobby
+    [16349302592] = true, -- GameDev Lobby
+    [17516510263] = true, -- GameStaging Lobby
+}
+
+local INGAME_PLACES = {
+    [16158315163] = true, -- GameLive Game
+    [16349312474] = true, -- GameDev Game
+    [16420562610] = true, -- GameStaging Game
+}
+
+local function ensureDir(path)
+    if not isfolder or not makefolder then
+        return false
+    end
+    local okE, ex = pcall(isfolder, path)
+    if okE and ex then
+        return true
+    end
+    return pcall(makefolder, path)
+end
+
+local function safeReadFile(path)
+    if not isfile or not readfile then
+        return nil
+    end
+    local okE, ex = pcall(isfile, path)
+    if not okE or not ex then
+        return nil
+    end
+    local okR, data = pcall(readfile, path)
+    if okR and type(data) == "string" and #data > 0 then
+        return data
+    end
+    return nil
+end
+
+local function atomicWriteFile(path, content)
+    if not writefile then
+        return false
+    end
+    ensureDir(HUB_DIR)
+    ensureDir(ACCOUNTS_DIR)
+    ensureDir(CACHE_DIR)
+    local tmp = path .. "." .. ACCOUNT_ID .. ".tmp"
+    local okTmp = pcall(writefile, tmp, content)
+    if okTmp and isfile and readfile then
+        local okE, ex = pcall(isfile, tmp)
+        if okE and ex then
+            local okR, ver = pcall(readfile, tmp)
+            if okR and ver == content then
+                local okW = pcall(writefile, path, content)
+                if delfile then
+                    pcall(delfile, tmp)
+                end
+                return okW
+            end
+        end
+    end
+    return pcall(writefile, path, content)
+end
+
+local function readJsonWithBackup(primary, backup)
+    for _, p in ipairs({ primary, backup }) do
+        local raw = safeReadFile(p)
+        if raw then
+            local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+            if ok and type(decoded) == "table" then
+                return decoded
+            end
+        end
+    end
+    return nil
+end
+
+local function readLoaderSettings()
+    local d = readJsonWithBackup(LOADER_SETTINGS_FILE, LOADER_SETTINGS_BAK) or {}
+    local rawDelay = tonumber(d.loadDelaySec)
+    local savedRepo = (type(d.repoBase) == "string" and d.repoBase ~= "" and not d.repoBase:find("YOUR_USERNAME", 1, true)) and d.repoBase or nil
+    local envRepo = (type(ENV.SKIBTD_REPO_BASE) == "string" and ENV.SKIBTD_REPO_BASE ~= "" and not ENV.SKIBTD_REPO_BASE:find("YOUR_USERNAME", 1, true)) and ENV.SKIBTD_REPO_BASE or nil
+    return {
+        autoExecute = (d.autoExecute ~= false),
+        userUnloaded = (d.userUnloaded == true),
+        loadDelaySec = math.clamp(math.floor((rawDelay or 4) + 0.5), 1, 45),
+        repoBase = envRepo or savedRepo or DEFAULT_REPO_BASE,
+    }
+end
+
+local function saveLoaderSettings(cfg)
+    local payload = {
+        autoExecute = (cfg.autoExecute == true),
+        userUnloaded = (cfg.userUnloaded == true),
+        loadDelaySec = math.clamp(math.floor((tonumber(cfg.loadDelaySec) or 4) + 0.5), 1, 45),
+        repoBase = tostring(cfg.repoBase or DEFAULT_REPO_BASE),
+    }
+    ENV.__SKIBTD_AUTO_EXECUTE = payload.autoExecute
+    ENV.__SKIBTD_USER_UNLOADED = payload.userUnloaded
+    local ok, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
+    if ok and type(encoded) == "string" then
+        atomicWriteFile(LOADER_SETTINGS_FILE, encoded)
+        atomicWriteFile(LOADER_SETTINGS_BAK, encoded)
+    end
+end
+
+local function getQueueTeleportFn()
+    return queue_on_teleport
+        or (syn and syn.queue_on_teleport)
+        or (fluxus and fluxus.queue_on_teleport)
+        or queueonteleport
+end
+
+local function notify(title, text, duration)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = duration or 4,
+        })
+    end)
+end
+
+local function fetchAndCompile(remoteNames, localFileName, repoBase)
+    local compiledFn = nil
+    local cachePath = CACHE_DIR .. "/" .. localFileName
+
+    if repoBase:match("^https?://") and not repoBase:find("YOUR_USERNAME", 1, true) then
+        local delays = { 0, 1.0, 2.0, 3.0 }
+        for attempt, dSec in ipairs(delays) do
+            if dSec > 0 then
+                task.wait(dSec)
+            end
+            for _, rName in ipairs(remoteNames) do
+                local url = repoBase .. rName .. "?t=" .. tostring(os.time()) .. "_" .. tostring(attempt)
+                local okH, body = pcall(function()
+                    return game:HttpGet(url, true)
+                end)
+                if okH and type(body) == "string" and #body > 1000 and not body:match("^%s*<") then
+                    local fn = loadstring(body, "=" .. rName)
+                    if fn then
+                        compiledFn = fn
+                        atomicWriteFile(cachePath, body)
+                        break
+                    end
+                end
+            end
+            if compiledFn then
+                break
+            end
+        end
+    end
+
+    if not compiledFn then
+        local candidates = {
+            "DecompilerHub/skibtdscripts/" .. localFileName,
+            "skibtdscripts/" .. localFileName,
+            localFileName,
+            cachePath,
+        }
+        for _, p in ipairs(candidates) do
+            local raw = safeReadFile(p)
+            if raw and #raw > 1000 then
+                local fn = loadstring(raw, "=" .. localFileName)
+                if fn then
+                    compiledFn = fn
+                    break
+                end
+            end
+        end
+    end
+
+    return compiledFn
+end
+
+local function armLoaderTeleport(repoBase)
+    local cfg = readLoaderSettings()
+    if cfg.autoExecute ~= true or cfg.userUnloaded == true then
+        return false
+    end
+    local qFn = getQueueTeleportFn()
+    if type(qFn) ~= "function" then
+        return false
+    end
+    if ENV.__SKIBTD_LOADER_ARMED_DM == game then
+        return true
+    end
+    ENV.__SKIBTD_LOADER_ARMED_DM = game
+
+    -- Cache local loader if present
+    for _, p in ipairs({
+        "DecompilerHub/skibtdscripts/SkibTD_Loader.txt",
+        "skibtdscripts/SkibTD_Loader.txt",
+        "SkibTD_Loader.txt",
+    }) do
+        local raw = safeReadFile(p)
+        if raw and #raw > 500 then
+            atomicWriteFile(CACHE_DIR .. "/SkibTD_Loader.txt", raw)
+            break
+        end
+    end
+
+    local escapedRepo = tostring(repoBase or DEFAULT_REPO_BASE):gsub("\\", "\\\\"):gsub('"', '\\"')
+    local payload = table.concat({
+        'task.spawn(function()',
+        '    if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end',
+        '    local Players = game:GetService("Players")',
+        '    local HttpService = game:GetService("HttpService")',
+        '    local StarterGui = game:GetService("StarterGui")',
+        '    local t0 = os.clock()',
+        '    while not Players.LocalPlayer and (os.clock() - t0) < 25 do task.wait(0.15) end',
+        '    local lp = Players.LocalPlayer',
+        '    if not lp then return end',
+        '    local pg = lp:FindFirstChildOfClass("PlayerGui")',
+        '    if not pg then pcall(function() pg = lp:WaitForChild("PlayerGui", 15) end) end',
+        '    task.wait(1.2)',
+        '    local uid = tostring(lp.UserId)',
+        '    local genv = (getgenv and getgenv()) or _G',
+        '    local function readCfg(p)',
+        '        if not isfile or not readfile then return nil end',
+        '        local okE, ex = pcall(isfile, p)',
+        '        if not okE or not ex then return nil end',
+        '        local okR, raw = pcall(readfile, p)',
+        '        if not okR or type(raw) ~= "string" then return nil end',
+        '        local okJ, dec = pcall(HttpService.JSONDecode, HttpService, raw)',
+        '        return (okJ and type(dec) == "table") and dec or nil',
+        '    end',
+        '    local cfg = readCfg("SkibTD_Hub/accounts/loader_" .. uid .. ".json") or readCfg("SkibTD_Hub/accounts/loader_" .. uid .. ".json.bak")',
+        '    if cfg and (cfg.autoExecute == false or cfg.userUnloaded == true) then return end',
+        '    if genv.__SKIBTD_LOADER_CLAIMED_DM == game then return end',
+        '    genv.__SKIBTD_LOADER_CLAIMED_DM = game',
+        '    local repo = (type(genv.SKIBTD_REPO_BASE) == "string" and genv.SKIBTD_REPO_BASE) or (cfg and type(cfg.repoBase) == "string" and cfg.repoBase) or "' .. escapedRepo .. '"',
+        '    local compiledFn',
+        '    if repo:match("^https?://") and not repo:find("YOUR_USERNAME", 1, true) then',
+        '        for attempt, dSec in ipairs({ 0, 1.0, 2.0, 3.0 }) do',
+        '            if dSec > 0 then task.wait(dSec) end',
+        '            for _, rName in ipairs({ "SkibTD_Loader", "SkibTD_Loader.txt" }) do',
+        '                local okH, body = pcall(function() return game:HttpGet(repo .. rName .. "?t=" .. tostring(os.time()) .. "_" .. tostring(attempt), true) end)',
+        '                if okH and type(body) == "string" and #body > 500 and not body:match("^%s*<") then',
+        '                    local fn = loadstring(body, "=SkibTD_Loader_TP")',
+        '                    if fn then',
+        '                        compiledFn = fn',
+        '                        if writefile then pcall(function() writefile("SkibTD_Hub/cache/SkibTD_Loader.txt", body) end) end',
+        '                        break',
+        '                    end',
+        '                end',
+        '            end',
+        '            if compiledFn then break end',
+        '        end',
+        '    end',
+        '    if not compiledFn and isfile and readfile then',
+        '        for _, p in ipairs({ "DecompilerHub/skibtdscripts/SkibTD_Loader.txt", "skibtdscripts/SkibTD_Loader.txt", "SkibTD_Loader.txt", "SkibTD_Hub/cache/SkibTD_Loader.txt" }) do',
+        '            local okE, ex = pcall(isfile, p)',
+        '            if okE and ex then',
+        '                local okR, raw = pcall(readfile, p)',
+        '                if okR and type(raw) == "string" and #raw > 500 then',
+        '                    local fn = loadstring(raw, "=SkibTD_Loader_Local")',
+        '                    if fn then compiledFn = fn break end',
+        '                end',
+        '            end',
+        '        end',
+        '    end',
+        '    if compiledFn then',
+        '        local okRun, runErr = pcall(compiledFn)',
+        '        if not okRun then',
+        '            genv.__SKIBTD_LOADER_CLAIMED_DM = nil',
+        '            pcall(function() StarterGui:SetCore("SendNotification", { Title = "Skibidi TD", Text = "Loader error: " .. tostring(runErr), Duration = 5 }) end)',
+        '        end',
+        '    else',
+        '        genv.__SKIBTD_LOADER_CLAIMED_DM = nil',
+        '    end',
+        'end)',
+    }, "\n")
+    pcall(qFn, payload)
+    return true
+end
+
+-- Respect manual reload vs teleport queue after Unload
+local cfg = readLoaderSettings()
+local fromQueue = (ENV.__SKIBTD_LOADER_CLAIMED_DM == game)
+if cfg.userUnloaded and fromQueue then
+    return
+end
+if cfg.userUnloaded and not fromQueue then
+    cfg.userUnloaded = false
+    saveLoaderSettings(cfg)
+end
+
+if fromQueue and ENV.__SKIBTD_LOADER_RAN_DM == game then
+    return
+end
+ENV.__SKIBTD_LOADER_RAN_DM = game
+
+if cfg.autoExecute then
+    armLoaderTeleport(cfg.repoBase)
+end
+
+local placeId = game.PlaceId
+if LOBBY_PLACES[placeId] then
+    if fromQueue and ENV.SkibTD_Lobby and ENV.SkibTD_Lobby.Alive then
+        return
+    end
+    local fn = fetchAndCompile({ "SkibTD_Lobby", "SkibTD_Lobby.txt" }, "SkibTD_Lobby.txt", cfg.repoBase)
+    if not fn then
+        ENV.__SKIBTD_LOADER_RAN_DM = nil
+        notify("Skibidi TD", "Failed to load Lobby script (SkibTD_Lobby.txt).", 5)
+        return
+    end
+    local okRun, runErr = pcall(fn)
+    if not okRun then
+        ENV.__SKIBTD_LOADER_RAN_DM = nil
+        notify("Skibidi TD", "Lobby error: " .. tostring(runErr), 5)
+    end
+elseif INGAME_PLACES[placeId] then
+    local fn = fetchAndCompile({ "SkibTD_InGame", "SkibTD_InGame.txt" }, "SkibTD_InGame.txt", cfg.repoBase)
+    if fn then
+        local okRun, runErr = pcall(fn)
+        if not okRun then
+            notify("Skibidi TD", "InGame error: " .. tostring(runErr), 5)
+        end
+    end
+end
