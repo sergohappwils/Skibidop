@@ -404,7 +404,7 @@ local Config = {
     OpenAmount = 1,
     AutoSummon = false,
     FallbackLower = false,
-    SummonDelay = 1.5,
+    SummonDelay = 0.1,
     ShowOffSale = false,
     AutoDismissPopup = true,
     FPSCap = 60,
@@ -431,7 +431,7 @@ local function loadConfig()
         end
     end
     if type(s.SummonDelay) == "number" then
-        Config.SummonDelay = math.clamp(math.floor(s.SummonDelay * 100 + 0.5) / 100, 0.5, 10.0)
+        Config.SummonDelay = math.clamp(math.floor(s.SummonDelay * 1000 + 0.5) / 1000, 0.0, 60.0)
     end
     if type(s.FPSCap) == "number" then
         Config.FPSCap = math.clamp(math.floor(s.FPSCap + 0.5), 1, 60)
@@ -1645,12 +1645,52 @@ addCheckRow(CtrlCard, "Auto-Hide Open Popup", Config.AutoDismissPopup, function(
     saveConfig()
 end, C.Accent)
 
-addStepperRow(CtrlCard, "Delay", 0.5, 10.0, 0.25, Config.SummonDelay, function(v)
-    return string.format("%.2fs", v)
-end, function(v)
-    Config.SummonDelay = v
-    saveConfig()
-end)
+do
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 32)
+    row.BackgroundColor3 = C.Row
+    row.BorderSizePixel = 0
+    row.Parent = CtrlCard
+    addCorner(row, 6)
+    addStroke(row, C.Stroke, 1)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.55, 0, 1, 0)
+    lbl.Position = UDim2.fromOffset(10, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = C.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = "Delay (sec)"
+    lbl.Parent = row
+
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(0.42, -10, 0, 24)
+    box.Position = UDim2.new(0.58, 0, 0.5, -12)
+    box.BackgroundColor3 = C.Bg
+    box.Font = Enum.Font.GothamBold
+    box.TextSize = 11
+    box.TextColor3 = C.Accent
+    box.PlaceholderText = "0.1"
+    box.PlaceholderColor3 = C.Muted
+    box.ClearTextOnFocus = false
+    box.Text = tostring(Config.SummonDelay)
+    box.Parent = row
+    addCorner(box, 5)
+    addStroke(box, C.Stroke, 1)
+
+    trackConn(box.FocusLost:Connect(function()
+        local cleaned = tostring(box.Text or ""):gsub(",", "."):gsub("[^%d%.]", "")
+        local parsed = tonumber(cleaned)
+        if parsed then
+            Config.SummonDelay = math.clamp(math.floor(parsed * 1000 + 0.5) / 1000, 0.0, 60.0)
+            saveConfig()
+            addLog("Delay -> " .. tostring(Config.SummonDelay) .. "s")
+        end
+        box.Text = tostring(Config.SummonDelay)
+    end))
+end
 
 -- ==================== TAB 2: CRATES ====================
 local CratesPage = UI.Pages.Crates
@@ -2077,6 +2117,6 @@ spawnTracked(function()
             end
         end
 
-        task.wait(0.25)
+        task.wait(0.05)
     end
 end)
