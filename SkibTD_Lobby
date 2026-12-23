@@ -54,7 +54,7 @@ local LOADER_SETTINGS_BAK = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json.b
 local LOBBY_SETTINGS_FILE = ACCOUNTS_DIR .. "/lobby_" .. ACCOUNT_ID .. ".json"
 local LOBBY_SETTINGS_BAK = ACCOUNTS_DIR .. "/lobby_" .. ACCOUNT_ID .. ".json.bak"
 local GUI_NAME = "SkibTD_Lobby_Hub"
-local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/YOUR_USERNAME/YOUR_REPO/refs/heads/main/"
+local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/sergohappwils/Skibidop/refs/heads/main/"
 
 local function ensureDir(path)
     if not isfolder or not makefolder then
