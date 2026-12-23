@@ -296,9 +296,10 @@ local function safeRequire(inst)
 end
 
 local CratesModule, UnitsModule, CurrenciesModule, TraitsModule, TraitRaritiesModule, ReplicaModule, KnitModule
-local CampaignConfigsModule, GenericMapConfigsModule, DifficultyConfigsModule
+local CampaignConfigsModule, GenericMapConfigsModule, DifficultyConfigsModule, RarityConfigsModule
 local CrateService, OpenCrateRF, CrateOpenedRE
 local TraitService, RollTraitRF, SetIgnoredRF, ClientReceivedRollRE
+local UnitMethodsService, SellUnitRF
 local GameQueueService, ListenForMenuInputRE, CampaignClassicService, FetchActsAccessRF
 local lastDepsScanAt = 0
 
@@ -306,9 +307,10 @@ local function resolveDeps(maxWaitSec)
     local now = os.clock()
     if (maxWaitSec or 0) <= 0 then
         local allReady = CratesModule and UnitsModule and TraitsModule and TraitRaritiesModule and ReplicaModule
-            and CampaignConfigsModule and GenericMapConfigsModule and DifficultyConfigsModule
+            and CampaignConfigsModule and GenericMapConfigsModule and DifficultyConfigsModule and RarityConfigsModule
             and (OpenCrateRF or CrateService) and CrateOpenedRE
             and (RollTraitRF or TraitService) and ClientReceivedRollRE
+            and (SellUnitRF or UnitMethodsService)
             and (ListenForMenuInputRE or GameQueueService)
             and (FetchActsAccessRF or CampaignClassicService)
         if allReady then
@@ -356,6 +358,9 @@ local function resolveDeps(maxWaitSec)
         if not DifficultyConfigsModule and skibCfgs then
             DifficultyConfigsModule = safeRequire(skibCfgs:FindFirstChild("DifficultyConfigs"))
         end
+        if not RarityConfigsModule and skibCfgs then
+            RarityConfigsModule = safeRequire(skibCfgs:FindFirstChild("RarityConfigs"))
+        end
         if not ReplicaModule and src then
             ReplicaModule = safeRequire(src:FindFirstChild("Replica"))
         end
@@ -371,6 +376,10 @@ local function resolveDeps(maxWaitSec)
                 local okT, tsvc = pcall(KnitModule.GetService, "TraitService")
                 if okT and tsvc then TraitService = tsvc end
             end
+            if not UnitMethodsService then
+                local okU, usvc = pcall(KnitModule.GetService, "UnitMethodsService")
+                if okU and usvc then UnitMethodsService = usvc end
+            end
             if not GameQueueService then
                 local okQ, qsvc = pcall(KnitModule.GetService, "GameQueueService")
                 if okQ and qsvc then GameQueueService = qsvc end
@@ -380,7 +389,7 @@ local function resolveDeps(maxWaitSec)
                 if okC and csvc then CampaignClassicService = csvc end
             end
         end
-        if (not OpenCrateRF or not CrateOpenedRE or not RollTraitRF or not SetIgnoredRF or not ClientReceivedRollRE or not ListenForMenuInputRE or not FetchActsAccessRF) and pkgs and pkgs:FindFirstChild("_Index") then
+        if (not OpenCrateRF or not CrateOpenedRE or not RollTraitRF or not SetIgnoredRF or not ClientReceivedRollRE or not SellUnitRF or not ListenForMenuInputRE or not FetchActsAccessRF) and pkgs and pkgs:FindFirstChild("_Index") then
             for _, d in ipairs(pkgs._Index:GetDescendants()) do
                 if d.Name == "CrateService" and d:IsA("Folder") then
                     local rf = d:FindFirstChild("RF")
@@ -396,6 +405,11 @@ local function resolveDeps(maxWaitSec)
                     end
                     if re then
                         ClientReceivedRollRE = ClientReceivedRollRE or re:FindFirstChild("ClientReceivedRoll")
+                    end
+                elseif d.Name == "UnitMethodsService" and d:IsA("Folder") then
+                    local rf = d:FindFirstChild("RF")
+                    if rf then
+                        SellUnitRF = SellUnitRF or rf:FindFirstChild("SellUnit")
                     end
                 elseif d.Name == "GameQueueService" and d:IsA("Folder") then
                     local re = d:FindFirstChild("RE")
@@ -474,6 +488,15 @@ local Hub = {
     ModeBadPads = {},
     ModeStatusMsg = "Pick gamemode, map, stage & difficulty",
     ModeStatusCol = "sub",
+    AutoSellDirty = true,
+    AutoSellSnapshotReq = false,
+    AutoSellCatalog = {},
+    ProtectedUnitIds = {},
+    ProtectedUnitsCount = 0,
+    ProtectedUnitsInitialized = false,
+    AutoSellAttempted = {},
+    AutoSellBusy = false,
+    SessionAutoSold = 0,
     CurrencyCache = {},
     CachedReplicaData = nil,
     Connections = {},
@@ -501,6 +524,28 @@ local function spawnTracked(fn)
     return co
 end
 
+local function addLog(msg)
+    local line = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(msg))
+    table.insert(Hub.Logs, line)
+    while #Hub.Logs > 140 do
+        table.remove(Hub.Logs, 1)
+    end
+    Hub.UIDirty = true
+end
+
+local function formatNum(n)
+    local num = math.floor(tonumber(n) or 0)
+    if num >= 1e9 then
+        return string.format("%.2fB", num / 1e9)
+    elseif num >= 1e6 then
+        return string.format("%.2fM", num / 1e6)
+    elseif num >= 1e4 then
+        return string.format("%.1fK", num / 1e3)
+    end
+    local s = tostring(num)
+    return s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+end
+
 local AFK_MODES = {
     "Combo (All Safe)",
     "Disable Idled",
@@ -513,6 +558,9 @@ local Config = {
     OpenAmount = 1,
     AutoSummon = false,
     SaveAutoSummon = false,
+    AutoSellEnabled = false,
+    SaveAutoSell = false,
+    AutoSellRarities = {},
     FallbackLower = false,
     SummonDelay = 0.1,
     ShowOffSale = false,
@@ -545,7 +593,7 @@ local function loadConfig()
     if type(s.OpenAmount) == "number" and table.find(OPEN_AMOUNTS, s.OpenAmount) then
         Config.OpenAmount = s.OpenAmount
     end
-    for _, k in ipairs({ "AutoSummon", "SaveAutoSummon", "FallbackLower", "ShowOffSale", "AutoDismissPopup", "AntiAFK" }) do
+    for _, k in ipairs({ "AutoSummon", "SaveAutoSummon", "AutoSellEnabled", "SaveAutoSell", "FallbackLower", "ShowOffSale", "AutoDismissPopup", "AntiAFK" }) do
         if type(s[k]) == "boolean" then
             Config[k] = s[k]
         end
@@ -553,6 +601,20 @@ local function loadConfig()
     -- If SaveAutoSummon is disabled, always start Auto Summon OFF on lobby join
     if Config.SaveAutoSummon ~= true then
         Config.AutoSummon = false
+    end
+    if type(s.AutoSellRarities) == "table" then
+        local ar = {}
+        for k, v in pairs(s.AutoSellRarities) do
+            if type(k) == "string" and v == true then
+                ar[k] = true
+            end
+        end
+        Config.AutoSellRarities = ar
+    end
+    -- If SaveAutoSell is disabled, always start Auto-Sell OFF & cleared on lobby join
+    if Config.SaveAutoSell ~= true then
+        Config.AutoSellEnabled = false
+        table.clear(Config.AutoSellRarities)
     end
     if type(s.SummonDelay) == "number" then
         Config.SummonDelay = math.clamp(math.floor(s.SummonDelay * 1000 + 0.5) / 1000, 0.0, 60.0)
@@ -703,6 +765,30 @@ local function rebuildCrateCatalog()
                 local onSale = (v.OnSale == true)
                 local keyStr = tostring(k)
                 if cur ~= "Robux" and price and price > 0 and price < 1e15 then
+                    local iconStr = (type(v.Icon) == "string" and v.Icon ~= "") and v.Icon or ""
+                    local contentsList = {}
+                    if type(v.Contents) == "table" then
+                        for _, item in pairs(v.Contents) do
+                            if type(item) == "table" and type(item.UnitName) == "string" then
+                                local uKey = item.UnitName
+                                local uDef = (type(UnitsModule) == "table" and type(UnitsModule[uKey]) == "table") and UnitsModule[uKey] or nil
+                                local uDisp = (uDef and (uDef.DisplayName or uDef.Name)) or uKey
+                                local uRar = (uDef and type(uDef.Rarity) == "string" and uDef.Rarity) or "Unknown"
+                                table.insert(contentsList, {
+                                    unitName = uKey,
+                                    displayName = tostring(uDisp),
+                                    rarity = uRar,
+                                    chance = tonumber(item.Chance) or 0,
+                                })
+                            end
+                        end
+                        table.sort(contentsList, function(a, b)
+                            if a.chance ~= b.chance then
+                                return a.chance < b.chance
+                            end
+                            return a.displayName:lower() < b.displayName:lower()
+                        end)
+                    end
                     local entry = {
                         key = keyStr,
                         id = tostring(v.CrateId or v.Id or keyStr),
@@ -712,6 +798,8 @@ local function rebuildCrateCatalog()
                         onSale = onSale,
                         isRotating = (v.IsRotating == true),
                         order = tonumber(v.LayoutOrder) or 999,
+                        icon = iconStr,
+                        contents = contentsList,
                     }
                     Hub.CrateByKey[entry.key] = entry
                     if onSale or Config.ShowOffSale then
@@ -2004,19 +2092,6 @@ end
 
 rebuildModeCatalog()
 
-local function formatNum(n)
-    local num = math.floor(tonumber(n) or 0)
-    if num >= 1e9 then
-        return string.format("%.2fB", num / 1e9)
-    elseif num >= 1e6 then
-        return string.format("%.2fM", num / 1e6)
-    elseif num >= 1e4 then
-        return string.format("%.1fK", num / 1e3)
-    end
-    local s = tostring(num)
-    return s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
-end
-
 local function getUnitRarity(unitName)
     if type(UnitsModule) == "table" and type(UnitsModule[unitName]) == "table" then
         return tostring(UnitsModule[unitName].Rarity or "Unknown")
@@ -2024,14 +2099,196 @@ local function getUnitRarity(unitName)
     return "Unknown"
 end
 
-local function addLog(msg)
-    local line = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(msg))
-    table.insert(Hub.Logs, line)
-    while #Hub.Logs > 140 do
-        table.remove(Hub.Logs, 1)
+-- ==================== UNIVERSAL AUTO-SELL BY RARITY (NEVER SELLS EXISTING UNITS) ====================
+local UNIT_RARITY_ORDER = {
+    Common = 1,
+    CommonEvo = 2,
+    Uncommon = 3,
+    UncommonEvo = 4,
+    Rare = 5,
+    RareEvo = 6,
+    Epic = 7,
+    EpicEvo = 8,
+    Legendary = 9,
+    LegendaryEvo = 10,
+    Mythic = 11,
+    MythicEvo = 12,
+    Godly = 13,
+    GodlyEvo = 14,
+    Cosmic = 15,
+    CosmicEvo = 16,
+    Exclusive = 17,
+    ExclusiveEvo = 18,
+}
+
+local UNIT_RARITY_COLOR = {
+    Common = Color3.fromRGB(130, 185, 130),
+    CommonEvo = Color3.fromRGB(110, 210, 140),
+    Uncommon = Color3.fromRGB(98, 200, 140),
+    UncommonEvo = Color3.fromRGB(80, 220, 155),
+    Rare = Color3.fromRGB(92, 185, 255),
+    RareEvo = Color3.fromRGB(70, 205, 255),
+    Epic = Color3.fromRGB(168, 120, 248),
+    EpicEvo = Color3.fromRGB(190, 132, 255),
+    Legendary = Color3.fromRGB(255, 185, 65),
+    LegendaryEvo = Color3.fromRGB(255, 205, 90),
+    Mythic = Color3.fromRGB(255, 118, 220),
+    MythicEvo = Color3.fromRGB(255, 148, 240),
+    Godly = Color3.fromRGB(255, 92, 110),
+    GodlyEvo = Color3.fromRGB(255, 122, 142),
+    Cosmic = Color3.fromRGB(120, 220, 255),
+    CosmicEvo = Color3.fromRGB(170, 238, 255),
+    Exclusive = Color3.fromRGB(255, 215, 100),
+    ExclusiveEvo = Color3.fromRGB(255, 232, 140),
+}
+
+local function rebuildAutoSellRarityCatalog()
+    local seen = {}
+    local list = {}
+    if type(UnitsModule) == "table" then
+        for _, def in pairs(UnitsModule) do
+            if type(def) == "table" and type(def.Rarity) == "string" and def.Rarity ~= "" then
+                local rKey = def.Rarity
+                seen[rKey] = (seen[rKey] or 0) + 1
+            end
+        end
     end
-    Hub.UIDirty = true
+    for rKey, cnt in pairs(seen) do
+        local display = rKey
+        if type(RarityConfigsModule) == "table" and type(RarityConfigsModule[rKey]) == "table" then
+            local nm = RarityConfigsModule[rKey].Name
+            if type(nm) == "string" and nm ~= "" and nm ~= "???" then
+                display = nm
+            end
+        end
+        table.insert(list, {
+            key = rKey,
+            name = display,
+            order = UNIT_RARITY_ORDER[rKey] or 50,
+            count = cnt,
+            color = UNIT_RARITY_COLOR[rKey] or Color3.fromRGB(170, 180, 198),
+        })
+    end
+    table.sort(list, function(a, b)
+        if a.order ~= b.order then
+            return a.order < b.order
+        end
+        return a.name:lower() < b.name:lower()
+    end)
+    Hub.AutoSellCatalog = list
+    Hub.AutoSellDirty = true
 end
+
+local function snapshotProtectedOwnedUnits(onlyNew)
+    local data = getReplicaData()
+    local unitsTbl = data and data.Units
+    if type(unitsTbl) ~= "table" then
+        return false
+    end
+    local added = 0
+    for uid in pairs(unitsTbl) do
+        if type(uid) == "string" and not Hub.ProtectedUnitIds[uid] then
+            if not onlyNew or not Config.AutoSellEnabled then
+                Hub.ProtectedUnitIds[uid] = true
+                added = added + 1
+            end
+        end
+    end
+    local totalProt = 0
+    for uid in pairs(Hub.ProtectedUnitIds) do
+        if unitsTbl[uid] ~= nil then
+            totalProt = totalProt + 1
+        end
+    end
+    Hub.ProtectedUnitsCount = totalProt
+    Hub.ProtectedUnitsInitialized = true
+    return true, added
+end
+
+local function runAutoSellScan()
+    if Hub.AutoSellBusy then
+        return
+    end
+    local data = getReplicaData()
+    local unitsTbl = data and data.Units
+    if type(unitsTbl) ~= "table" then
+        return
+    end
+
+    -- Safety gate: always snapshot existing inventory first before ever selling anything
+    if not Hub.ProtectedUnitsInitialized then
+        snapshotProtectedOwnedUnits(false)
+        Hub.UIDirty = true
+        return
+    end
+
+    -- When Auto-Sell is OFF, continuously protect every unit you obtain so turning it ON later never sells them!
+    if not Config.AutoSellEnabled then
+        snapshotProtectedOwnedUnits(false)
+        return
+    end
+
+    if not SellUnitRF and not UnitMethodsService then
+        return
+    end
+
+    local toSell = {}
+    local totalProt = 0
+    for uid, u in pairs(unitsTbl) do
+        if Hub.ProtectedUnitIds[uid] then
+            totalProt = totalProt + 1
+        elseif type(u) == "table" and not Hub.AutoSellAttempted[uid] then
+            local eq = (tonumber(u.Equipped) or 0) > 0
+            local lk = (u.Locked == true)
+            if eq or lk then
+                Hub.ProtectedUnitIds[uid] = true
+                totalProt = totalProt + 1
+            else
+                local rar = getUnitRarity(tostring(u.Name or ""))
+                if rar ~= "Unknown" and Config.AutoSellRarities[rar] == true then
+                    table.insert(toSell, { uid = uid, name = tostring(u.Name or ""), rarity = rar })
+                end
+            end
+        end
+    end
+    Hub.ProtectedUnitsCount = totalProt
+
+    if #toSell == 0 then
+        return
+    end
+
+    Hub.AutoSellBusy = true
+    for _, item in ipairs(toSell) do
+        if not isAlive() or not Config.AutoSellEnabled then
+            break
+        end
+        -- Re-verify right before invoking remote
+        local uNow = data.Units and data.Units[item.uid]
+        if type(uNow) == "table" and not Hub.ProtectedUnitIds[item.uid] and (tonumber(uNow.Equipped) or 0) == 0 and uNow.Locked ~= true then
+            Hub.AutoSellAttempted[item.uid] = true
+            local ok, res = pcall(function()
+                if SellUnitRF and SellUnitRF:IsA("RemoteFunction") then
+                    return SellUnitRF:InvokeServer(item.uid)
+                elseif UnitMethodsService and type(UnitMethodsService.SellUnit) == "function" then
+                    return UnitMethodsService:SellUnit(item.uid)
+                end
+            end)
+            if ok and res ~= false then
+                Hub.SessionAutoSold = Hub.SessionAutoSold + 1
+                addLog(string.format("Auto-Sold: %s [%s]", item.name, item.rarity))
+            else
+                -- Retry once later if transient failure; don't mark protected
+                Hub.AutoSellAttempted[item.uid] = nil
+            end
+            task.wait(0.05)
+        end
+    end
+    Hub.AutoSellBusy = false
+    Hub.UIDirty = true
+    Hub.TraitUnitsDirty = true
+end
+
+rebuildAutoSellRarityCatalog()
 
 local function copyToClipboard(text)
     local fn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
@@ -3106,8 +3363,332 @@ do
     end))
 end
 
+-- Universal Auto-Sell by Rarity Card (applies to ALL crates & summons; never sells existing units)
+local AutoSellCard = createCard(SummonPage, "Auto-Sell New Pulls (All Crates)")
+addCheckRow(AutoSellCard, "Auto-Sell Enabled", Config.AutoSellEnabled, function(state)
+    Config.AutoSellEnabled = (state == true)
+    if Config.AutoSellEnabled then
+        -- Snapshot EVERY unit currently owned so nothing existing can ever be sold!
+        Hub.AutoSellSnapshotReq = true
+        addLog("Auto-Sell -> ON (existing units protected)")
+    else
+        addLog("Auto-Sell -> OFF")
+    end
+    saveConfig()
+    Hub.UIDirty = true
+end, C.Red)
+
+addCheckRow(AutoSellCard, "Save Auto-Sell (Rejoin)", Config.SaveAutoSell, function(state)
+    Config.SaveAutoSell = (state == true)
+    saveConfig()
+    addLog("Save Auto-Sell -> " .. (Config.SaveAutoSell and "ON (saves enabled rarities on rejoin)" or "OFF (starts OFF on rejoin)"))
+end, C.Amber)
+
+local AutoSellStatusLbl = Instance.new("TextLabel")
+AutoSellStatusLbl.Size = UDim2.new(1, 0, 0, 15)
+AutoSellStatusLbl.BackgroundTransparency = 1
+AutoSellStatusLbl.Font = Enum.Font.GothamMedium
+AutoSellStatusLbl.TextSize = 10
+AutoSellStatusLbl.TextColor3 = C.Sub
+AutoSellStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+AutoSellStatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+AutoSellStatusLbl.Text = "Protected: 0 owned  ·  Auto-Sold: 0"
+AutoSellStatusLbl.Parent = AutoSellCard
+
+local ASQuickRow = Instance.new("Frame")
+ASQuickRow.Size = UDim2.new(1, 0, 0, 24)
+ASQuickRow.BackgroundTransparency = 1
+ASQuickRow.Parent = AutoSellCard
+local ASQuickLay = Instance.new("UIListLayout")
+ASQuickLay.FillDirection = Enum.FillDirection.Horizontal
+ASQuickLay.Padding = UDim.new(0, 4)
+ASQuickLay.Parent = ASQuickRow
+
+for _, qDef in ipairs({
+    { L = "C–Rare", Max = 6, Col = Color3.fromRGB(38, 72, 108) },
+    { L = "≤ Epic", Max = 8, Col = Color3.fromRGB(78, 48, 120) },
+    { L = "≤ Leg", Max = 10, Col = Color3.fromRGB(118, 78, 24) },
+    { L = "Clear", Max = 0, Col = C.Row },
+}) do
+    local qb = Instance.new("TextButton")
+    qb.Size = UDim2.new(0.25, -3, 1, 0)
+    qb.BackgroundColor3 = qDef.Col
+    qb.Font = Enum.Font.GothamBold
+    qb.TextSize = 10
+    qb.TextColor3 = Color3.new(1, 1, 1)
+    qb.Text = qDef.L
+    qb.Parent = ASQuickRow
+    addCorner(qb, 5)
+    addStroke(qb, C.Stroke, 1)
+    trackConn(qb.MouseButton1Click:Connect(function()
+        Hub.AutoSellSnapshotReq = true
+        table.clear(Config.AutoSellRarities)
+        if qDef.Max > 0 then
+            for _, r in ipairs(Hub.AutoSellCatalog) do
+                if r.order <= qDef.Max then
+                    Config.AutoSellRarities[r.key] = true
+                end
+            end
+        end
+        saveConfig()
+        Hub.AutoSellDirty = true
+        addLog("Auto-Sell rarities -> " .. qDef.L)
+    end))
+end
+
+local AutoSellScroll = Instance.new("ScrollingFrame")
+AutoSellScroll.Size = UDim2.new(1, 0, 0, 132)
+AutoSellScroll.BackgroundColor3 = C.Bg
+AutoSellScroll.BorderSizePixel = 0
+AutoSellScroll.ScrollBarThickness = 4
+AutoSellScroll.ScrollBarImageColor3 = C.Accent
+AutoSellScroll.CanvasSize = UDim2.fromOffset(0, 0)
+AutoSellScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+AutoSellScroll.Parent = AutoSellCard
+addCorner(AutoSellScroll, 6)
+addStroke(AutoSellScroll, C.Stroke, 1)
+local asPad = Instance.new("UIPadding")
+asPad.PaddingTop, asPad.PaddingBottom, asPad.PaddingLeft, asPad.PaddingRight = UDim.new(0, 4), UDim.new(0, 4), UDim.new(0, 4), UDim.new(0, 6)
+asPad.Parent = AutoSellScroll
+local asLay = Instance.new("UIListLayout")
+asLay.Padding = UDim.new(0, 3)
+asLay.SortOrder = Enum.SortOrder.LayoutOrder
+asLay.Parent = AutoSellScroll
+
+local function refreshAutoSellUI()
+    for _, ch in ipairs(AutoSellScroll:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    if #Hub.AutoSellCatalog == 0 then
+        local e = Instance.new("TextLabel")
+        e.Size = UDim2.new(1, 0, 0, 22)
+        e.BackgroundTransparency = 1
+        e.Font = Enum.Font.Gotham
+        e.TextSize = 11
+        e.TextColor3 = C.Muted
+        e.Text = "Loading rarities..."
+        e.Parent = AutoSellScroll
+        return
+    end
+    for i, r in ipairs(Hub.AutoSellCatalog) do
+        local isSell = (Config.AutoSellRarities[r.key] == true)
+        local row = Instance.new("TextButton")
+        row.LayoutOrder = i
+        row.Size = UDim2.new(1, -4, 0, 26)
+        row.BackgroundColor3 = isSell and Color3.fromRGB(64, 28, 34) or C.Row
+        row.Text = ""
+        row.AutoButtonColor = false
+        row.Parent = AutoSellScroll
+        addCorner(row, 5)
+        addStroke(row, isSell and C.Red or C.Stroke, isSell and 1.5 or 1)
+
+        local stripe = Instance.new("Frame")
+        stripe.Size = UDim2.new(0, 4, 1, -8)
+        stripe.Position = UDim2.fromOffset(4, 4)
+        stripe.BackgroundColor3 = r.color
+        stripe.BorderSizePixel = 0
+        stripe.Parent = row
+        addCorner(stripe, 2)
+
+        local nm = Instance.new("TextLabel")
+        nm.Size = UDim2.new(1, -72, 1, 0)
+        nm.Position = UDim2.fromOffset(14, 0)
+        nm.BackgroundTransparency = 1
+        nm.Font = Enum.Font.GothamBold
+        nm.TextSize = 11
+        nm.TextColor3 = isSell and Color3.fromRGB(255, 198, 202) or C.Text
+        nm.TextXAlignment = Enum.TextXAlignment.Left
+        nm.TextTruncate = Enum.TextTruncate.AtEnd
+        nm.Text = string.format("%s (%d units)", r.name, r.count)
+        nm.Parent = row
+
+        local pill = Instance.new("TextLabel")
+        pill.Size = UDim2.fromOffset(48, 18)
+        pill.Position = UDim2.new(1, -54, 0.5, -9)
+        pill.BackgroundColor3 = isSell and C.Red or C.Bg
+        pill.Font = Enum.Font.GothamBold
+        pill.TextSize = 9
+        pill.TextColor3 = isSell and Color3.new(1, 1, 1) or C.Muted
+        pill.Text = isSell and "SELL" or "KEEP"
+        pill.Parent = row
+        addCorner(pill, 4)
+
+        trackConn(row.MouseButton1Click:Connect(function()
+            if Config.AutoSellRarities[r.key] == true then
+                Config.AutoSellRarities[r.key] = nil
+                addLog("Auto-Sell -> KEEP " .. r.name)
+            else
+                -- Re-snapshot owned units right before enabling a new rarity
+                Hub.AutoSellSnapshotReq = true
+                Config.AutoSellRarities[r.key] = true
+                addLog("Auto-Sell -> SELL new " .. r.name)
+            end
+            saveConfig()
+            Hub.AutoSellDirty = true
+        end))
+    end
+end
+
 -- ==================== TAB 2: CRATES ====================
 local CratesPage = UI.Pages.Crates
+
+-- Compact Crate Contents & Odds Preview Card
+local PreviewCard = createCard(CratesPage, "Crate Contents & Odds")
+local PreviewHeader = Instance.new("Frame")
+PreviewHeader.Size = UDim2.new(1, 0, 0, 34)
+PreviewHeader.BackgroundColor3 = C.Row
+PreviewHeader.BorderSizePixel = 0
+PreviewHeader.Parent = PreviewCard
+addCorner(PreviewHeader, 6)
+addStroke(PreviewHeader, C.Stroke, 1)
+
+local PreviewIcon = Instance.new("ImageLabel")
+PreviewIcon.Size = UDim2.fromOffset(26, 26)
+PreviewIcon.Position = UDim2.fromOffset(5, 4)
+PreviewIcon.BackgroundTransparency = 1
+PreviewIcon.ScaleType = Enum.ScaleType.Fit
+PreviewIcon.Visible = false
+PreviewIcon.Parent = PreviewHeader
+
+local PreviewTitle = Instance.new("TextLabel")
+PreviewTitle.Size = UDim2.new(1, -16, 0, 16)
+PreviewTitle.Position = UDim2.fromOffset(10, 3)
+PreviewTitle.BackgroundTransparency = 1
+PreviewTitle.Font = Enum.Font.GothamBold
+PreviewTitle.TextSize = 12
+PreviewTitle.TextColor3 = C.Text
+PreviewTitle.TextXAlignment = Enum.TextXAlignment.Left
+PreviewTitle.TextTruncate = Enum.TextTruncate.AtEnd
+PreviewTitle.Text = "Select a crate"
+PreviewTitle.Parent = PreviewHeader
+
+local PreviewSub = Instance.new("TextLabel")
+PreviewSub.Size = UDim2.new(1, -16, 0, 13)
+PreviewSub.Position = UDim2.fromOffset(10, 18)
+PreviewSub.BackgroundTransparency = 1
+PreviewSub.Font = Enum.Font.Gotham
+PreviewSub.TextSize = 10
+PreviewSub.TextColor3 = C.Sub
+PreviewSub.TextXAlignment = Enum.TextXAlignment.Left
+PreviewSub.TextTruncate = Enum.TextTruncate.AtEnd
+PreviewSub.Text = "Tap Odds on any crate below"
+PreviewSub.Parent = PreviewHeader
+
+local PreviewList = Instance.new("Frame")
+PreviewList.Size = UDim2.new(1, 0, 0, 0)
+PreviewList.AutomaticSize = Enum.AutomaticSize.Y
+PreviewList.BackgroundTransparency = 1
+PreviewList.Parent = PreviewCard
+local PreviewLay = Instance.new("UIListLayout")
+PreviewLay.Padding = UDim.new(0, 3)
+PreviewLay.SortOrder = Enum.SortOrder.LayoutOrder
+PreviewLay.Parent = PreviewList
+
+local function formatChancePct(ch)
+    local n = tonumber(ch) or 0
+    if n <= 0 then
+        return "0%"
+    elseif n < 0.1 then
+        return string.format("%.3f%%", n)
+    elseif n < 10 then
+        return string.format("%.2f%%", n)
+    elseif math.abs(n - math.floor(n)) < 0.01 then
+        return string.format("%d%%", math.floor(n + 0.5))
+    end
+    return string.format("%.2f%%", n)
+end
+
+local function refreshCratePreviewUI()
+    for _, ch in ipairs(PreviewList:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    local key = Hub.PreviewCrateKey or Config.SelectedCrate
+    local entry = Hub.CrateByKey[key] or Hub.CrateCatalog[1]
+    if not entry then
+        PreviewIcon.Visible = false
+        PreviewTitle.Position = UDim2.fromOffset(10, 3)
+        PreviewTitle.Size = UDim2.new(1, -16, 0, 16)
+        PreviewSub.Position = UDim2.fromOffset(10, 18)
+        PreviewSub.Size = UDim2.new(1, -16, 0, 13)
+        PreviewTitle.Text = "No crate selected"
+        PreviewSub.Text = ""
+        return
+    end
+
+    local hasIcon = (type(entry.icon) == "string" and entry.icon ~= "")
+    PreviewIcon.Visible = hasIcon
+    if hasIcon then
+        PreviewIcon.Image = entry.icon
+        PreviewTitle.Position = UDim2.fromOffset(38, 3)
+        PreviewTitle.Size = UDim2.new(1, -46, 0, 16)
+        PreviewSub.Position = UDim2.fromOffset(38, 18)
+        PreviewSub.Size = UDim2.new(1, -46, 0, 13)
+    else
+        PreviewTitle.Position = UDim2.fromOffset(10, 3)
+        PreviewTitle.Size = UDim2.new(1, -16, 0, 16)
+        PreviewSub.Position = UDim2.fromOffset(10, 18)
+        PreviewSub.Size = UDim2.new(1, -16, 0, 13)
+    end
+
+    PreviewTitle.Text = entry.name .. (entry.isRotating and "  (Rotating)" or "")
+    local contents = entry.contents or {}
+    PreviewSub.Text = string.format("%s %s  ·  %d unit(s)", formatNum(entry.price), entry.currency, #contents)
+
+    if #contents == 0 then
+        local e = Instance.new("TextLabel")
+        e.Size = UDim2.new(1, 0, 0, 20)
+        e.BackgroundTransparency = 1
+        e.Font = Enum.Font.Gotham
+        e.TextSize = 10
+        e.TextColor3 = C.Muted
+        e.Text = "No contents listed for this crate."
+        e.Parent = PreviewList
+        return
+    end
+
+    for i, item in ipairs(contents) do
+        local rarCol = UNIT_RARITY_COLOR[item.rarity] or C.Sub
+        local row = Instance.new("Frame")
+        row.LayoutOrder = i
+        row.Size = UDim2.new(1, 0, 0, 24)
+        row.BackgroundColor3 = C.Row
+        row.BorderSizePixel = 0
+        row.Parent = PreviewList
+        addCorner(row, 4)
+
+        local stripe = Instance.new("Frame")
+        stripe.Size = UDim2.new(0, 3, 1, -8)
+        stripe.Position = UDim2.fromOffset(4, 4)
+        stripe.BackgroundColor3 = rarCol
+        stripe.BorderSizePixel = 0
+        stripe.Parent = row
+        addCorner(stripe, 2)
+
+        local nm = Instance.new("TextLabel")
+        nm.Size = UDim2.new(1, -70, 1, 0)
+        nm.Position = UDim2.fromOffset(12, 0)
+        nm.BackgroundTransparency = 1
+        nm.Font = Enum.Font.GothamMedium
+        nm.TextSize = 11
+        nm.TextColor3 = C.Text
+        nm.TextXAlignment = Enum.TextXAlignment.Left
+        nm.TextTruncate = Enum.TextTruncate.AtEnd
+        nm.Text = string.format("%s  (%s)", item.displayName, item.rarity)
+        nm.Parent = row
+
+        local pct = Instance.new("TextLabel")
+        pct.Size = UDim2.fromOffset(52, 16)
+        pct.Position = UDim2.new(1, -56, 0.5, -8)
+        pct.BackgroundColor3 = C.Bg
+        pct.Font = Enum.Font.GothamBold
+        pct.TextSize = 10
+        pct.TextColor3 = rarCol
+        pct.Text = formatChancePct(item.chance)
+        pct.Parent = row
+        addCorner(pct, 4)
+    end
+end
+
 local CratesCard = createCard(CratesPage, "Choose Crate")
 
 addCheckRow(CratesCard, "Show Off-Sale Crates", Config.ShowOffSale, function(state)
@@ -3131,6 +3712,7 @@ local function refreshCrateListUI()
     for _, ch in ipairs(CrateListContainer:GetChildren()) do
         if ch:IsA("GuiObject") then ch:Destroy() end
     end
+    refreshCratePreviewUI()
     if #Hub.CrateCatalog == 0 then
         local empty = Instance.new("TextLabel")
         empty.Size = UDim2.new(1, 0, 0, 26)
@@ -3144,9 +3726,11 @@ local function refreshCrateListUI()
     end
     for i, entry in ipairs(Hub.CrateCatalog) do
         local isSel = (entry.key == Config.SelectedCrate)
+        local hasIcon = (type(entry.icon) == "string" and entry.icon ~= "")
+        local textX = hasIcon and 42 or 10
         local row = Instance.new("TextButton")
         row.LayoutOrder = i
-        row.Size = UDim2.new(1, 0, 0, 42)
+        row.Size = UDim2.new(1, 0, 0, 44)
         row.BackgroundColor3 = isSel and Color3.fromRGB(28, 48, 84) or C.Row
         row.Text = ""
         row.AutoButtonColor = false
@@ -3154,9 +3738,19 @@ local function refreshCrateListUI()
         addCorner(row, 6)
         addStroke(row, isSel and C.Accent or C.Stroke, 1)
 
+        if hasIcon then
+            local icon = Instance.new("ImageLabel")
+            icon.Size = UDim2.fromOffset(28, 28)
+            icon.Position = UDim2.fromOffset(8, 8)
+            icon.BackgroundTransparency = 1
+            icon.ScaleType = Enum.ScaleType.Fit
+            icon.Image = entry.icon
+            icon.Parent = row
+        end
+
         local nameLbl = Instance.new("TextLabel")
-        nameLbl.Size = UDim2.new(1, -110, 0, 17)
-        nameLbl.Position = UDim2.fromOffset(10, 5)
+        nameLbl.Size = UDim2.new(1, -(textX + 126), 0, 17)
+        nameLbl.Position = UDim2.fromOffset(textX, 6)
         nameLbl.BackgroundTransparency = 1
         nameLbl.Font = Enum.Font.GothamBold
         nameLbl.TextSize = 12
@@ -3168,19 +3762,32 @@ local function refreshCrateListUI()
 
         local bal = getCachedCurrency(entry.currency)
         local subLbl = Instance.new("TextLabel")
-        subLbl.Size = UDim2.new(1, -110, 0, 14)
-        subLbl.Position = UDim2.fromOffset(10, 22)
+        subLbl.Size = UDim2.new(1, -(textX + 126), 0, 14)
+        subLbl.Position = UDim2.fromOffset(textX, 23)
         subLbl.BackgroundTransparency = 1
         subLbl.Font = Enum.Font.Gotham
         subLbl.TextSize = 10
         subLbl.TextColor3 = C.Sub
         subLbl.TextXAlignment = Enum.TextXAlignment.Left
+        subLbl.TextTruncate = Enum.TextTruncate.AtEnd
         subLbl.Text = string.format("%s %s  ·  You: %s", formatNum(entry.price), entry.currency, formatNum(bal))
         subLbl.Parent = row
 
+        local oddsBtn = Instance.new("TextButton")
+        oddsBtn.Size = UDim2.fromOffset(42, 22)
+        oddsBtn.Position = UDim2.new(1, -124, 0.5, -11)
+        oddsBtn.BackgroundColor3 = (Hub.PreviewCrateKey == entry.key) and Color3.fromRGB(48, 72, 118) or C.Bg
+        oddsBtn.Font = Enum.Font.GothamBold
+        oddsBtn.TextSize = 10
+        oddsBtn.TextColor3 = C.Accent
+        oddsBtn.Text = "Odds"
+        oddsBtn.Parent = row
+        addCorner(oddsBtn, 5)
+        addStroke(oddsBtn, C.Stroke, 1)
+
         local badge = Instance.new("TextLabel")
-        badge.Size = UDim2.fromOffset(78, 22)
-        badge.Position = UDim2.new(1, -86, 0.5, -11)
+        badge.Size = UDim2.fromOffset(72, 22)
+        badge.Position = UDim2.new(1, -78, 0.5, -11)
         badge.BackgroundColor3 = isSel and C.Accent or C.Bg
         badge.Font = Enum.Font.GothamBold
         badge.TextSize = 10
@@ -3189,8 +3796,14 @@ local function refreshCrateListUI()
         badge.Parent = row
         addCorner(badge, 5)
 
+        trackConn(oddsBtn.MouseButton1Click:Connect(function()
+            Hub.PreviewCrateKey = entry.key
+            Hub.CratesDirty = true
+        end))
+
         trackConn(row.MouseButton1Click:Connect(function()
             Config.SelectedCrate = entry.key
+            Hub.PreviewCrateKey = entry.key
             saveConfig()
             addLog("Selected crate: " .. entry.name .. " (" .. entry.key .. ")")
             Hub.CratesDirty = true
@@ -4340,6 +4953,11 @@ function UI.RefreshAll()
         CancelTPBtn.Text = (Hub.ModeTPArmed and Config.AutoTP and not Hub.ModeTPFired) and "Cancel TP" or "Cancel"
     end
 
+    if AutoSellStatusLbl then
+        AutoSellStatusLbl.Text = string.format("Protected: %d owned  ·  Auto-Sold: %d", Hub.ProtectedUnitsCount or 0, Hub.SessionAutoSold or 0)
+        AutoSellStatusLbl.TextColor3 = Config.AutoSellEnabled and C.Amber or C.Sub
+    end
+
     LogBox.Text = table.concat(Hub.Logs, "\n")
     if #Hub.Logs > 0 then
         FooterLabel.Text = Hub.Logs[#Hub.Logs]
@@ -4364,6 +4982,11 @@ end
 function UI.RefreshModes()
     if not isAlive() then return end
     refreshModesUI()
+end
+
+function UI.RefreshAutoSell()
+    if not isAlive() then return end
+    refreshAutoSellUI()
 end
 
 switchTab("Summon")
@@ -4461,6 +5084,10 @@ spawnTracked(function()
             Hub.ModesDirty = false
             pcall(UI.RefreshModes)
         end
+        if Hub.AutoSellDirty then
+            Hub.AutoSellDirty = false
+            pcall(UI.RefreshAutoSell)
+        end
         if Hub.UIDirty then
             Hub.UIDirty = false
             pcall(UI.RefreshAll)
@@ -4477,15 +5104,18 @@ spawnTracked(function()
     pcall(bindTraitReceivedEvent)
     if #Hub.TraitCatalog == 0 then pcall(rebuildTraitCatalog) end
     if #Hub.ModeCatalog == 0 then pcall(rebuildModeCatalog) end
+    if #Hub.AutoSellCatalog == 0 then pcall(rebuildAutoSellRarityCatalog) end
+    pcall(snapshotProtectedOwnedUnits, false)
     pcall(refreshModeAccessCache)
     pcall(refreshCurrencyCache)
     pcall(refreshTraitUnitsCache, true)
     local entry = Hub.CrateByKey[Config.SelectedCrate]
-    addLog(string.format("Ready (%s | %d crates | %d traits | %d modes | Selected: %s)", ACCOUNT_NAME, #Hub.CrateCatalog, #Hub.TraitCatalog, #Hub.ModeCatalog, entry and entry.name or Config.SelectedCrate))
+    addLog(string.format("Ready (%s | %d crates | %d traits | %d modes | %d units protected)", ACCOUNT_NAME, #Hub.CrateCatalog, #Hub.TraitCatalog, #Hub.ModeCatalog, Hub.ProtectedUnitsCount))
     Hub.CratesDirty = true
     Hub.TraitsDirty = true
     Hub.TraitUnitsDirty = true
     Hub.ModesDirty = true
+    Hub.AutoSellDirty = true
     Hub.UIDirty = true
 
     if Config.AutoTP then
@@ -4516,9 +5146,18 @@ spawnTracked(function()
             pcall(bindTraitReceivedEvent)
             if #Hub.TraitCatalog == 0 then pcall(rebuildTraitCatalog) end
             if #Hub.ModeCatalog == 0 then pcall(rebuildModeCatalog) end
+            if #Hub.AutoSellCatalog == 0 then pcall(rebuildAutoSellRarityCatalog) end
             pcall(refreshCurrencyCache)
             pcall(refreshTraitUnitsCache, false)
         end
+
+        if Hub.AutoSellSnapshotReq then
+            Hub.AutoSellSnapshotReq = false
+            pcall(snapshotProtectedOwnedUnits, false)
+            Hub.UIDirty = true
+        end
+
+        pcall(runAutoSellScan)
 
         if (os.clock() - lastModeSync) >= 30 then
             lastModeSync = os.clock()
