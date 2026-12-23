@@ -295,15 +295,32 @@ local function safeRequire(inst)
     return ok and mod or nil
 end
 
-local CratesModule, UnitsModule, CurrenciesModule, ReplicaModule, KnitModule
+local CratesModule, UnitsModule, CurrenciesModule, TraitsModule, TraitRaritiesModule, ReplicaModule, KnitModule
 local CrateService, OpenCrateRF, CrateOpenedRE
+local TraitService, RollTraitRF, SetIgnoredRF, ClientReceivedRollRE
+local lastDepsScanAt = 0
 
 local function resolveDeps(maxWaitSec)
+    local now = os.clock()
+    if (maxWaitSec or 0) <= 0 then
+        local allReady = CratesModule and UnitsModule and TraitsModule and TraitRaritiesModule and ReplicaModule
+            and (OpenCrateRF or CrateService) and CrateOpenedRE
+            and (RollTraitRF or TraitService) and ClientReceivedRollRE
+        if allReady then
+            return
+        end
+        if (now - lastDepsScanAt) < 2.0 then
+            return
+        end
+    end
+    lastDepsScanAt = now
+
     local deadline = os.clock() + (tonumber(maxWaitSec) or 0)
     while true do
         local idx = ReplicatedStorage:FindFirstChild("Index")
         local src = ReplicatedStorage:FindFirstChild("Source")
         local pkgs = ReplicatedStorage:FindFirstChild("Packages")
+        local sharedUI = ReplicatedStorage:FindFirstChild("SharedUI")
 
         if not CratesModule and idx then
             CratesModule = safeRequire(idx:FindFirstChild("Crates"))
@@ -313,6 +330,15 @@ local function resolveDeps(maxWaitSec)
         end
         if not CurrenciesModule and idx then
             CurrenciesModule = safeRequire(idx:FindFirstChild("Currencies"))
+        end
+        if not TraitsModule and idx then
+            TraitsModule = safeRequire(idx:FindFirstChild("Traits"))
+        end
+        if not TraitRaritiesModule and sharedUI then
+            local cfgs = sharedUI:FindFirstChild("Configurations")
+            if cfgs then
+                TraitRaritiesModule = safeRequire(cfgs:FindFirstChild("TraitRarities"))
+            end
         end
         if not ReplicaModule and src then
             ReplicaModule = safeRequire(src:FindFirstChild("Replica"))
@@ -326,19 +352,34 @@ local function resolveDeps(maxWaitSec)
                 CrateService = svc
             end
         end
-        if (not OpenCrateRF or not CrateOpenedRE) and pkgs and pkgs:FindFirstChild("_Index") then
+        if not TraitService and KnitModule and type(KnitModule.GetService) == "function" then
+            local okT, tsvc = pcall(KnitModule.GetService, "TraitService")
+            if okT and tsvc then
+                TraitService = tsvc
+            end
+        end
+        if (not OpenCrateRF or not CrateOpenedRE or not RollTraitRF or not SetIgnoredRF or not ClientReceivedRollRE) and pkgs and pkgs:FindFirstChild("_Index") then
             for _, d in ipairs(pkgs._Index:GetDescendants()) do
                 if d.Name == "CrateService" and d:IsA("Folder") then
                     local rf = d:FindFirstChild("RF")
                     local re = d:FindFirstChild("RE")
                     if rf then OpenCrateRF = OpenCrateRF or rf:FindFirstChild("OpenCrate") end
                     if re then CrateOpenedRE = CrateOpenedRE or re:FindFirstChild("CrateOpened") end
-                    break
+                elseif d.Name == "TraitService" and d:IsA("Folder") then
+                    local rf = d:FindFirstChild("RF")
+                    local re = d:FindFirstChild("RE")
+                    if rf then
+                        RollTraitRF = RollTraitRF or rf:FindFirstChild("RollTrait")
+                        SetIgnoredRF = SetIgnoredRF or rf:FindFirstChild("SetIgnored")
+                    end
+                    if re then
+                        ClientReceivedRollRE = ClientReceivedRollRE or re:FindFirstChild("ClientReceivedRoll")
+                    end
                 end
             end
         end
 
-        if (CratesModule and (OpenCrateRF or CrateService)) or os.clock() >= deadline then
+        if (CratesModule and (OpenCrateRF or CrateService) and TraitsModule and (RollTraitRF or TraitService)) or os.clock() >= deadline then
             break
         end
         task.wait(0.15)
@@ -363,8 +404,29 @@ local Hub = {
     LastWarnErr = 0,
     UIDirty = true,
     CratesDirty = true,
+    TraitsDirty = true,
+    TraitUnitsDirty = true,
     CrateCatalog = {},
     CrateByKey = {},
+    TraitCatalog = {},
+    TraitByKey = {},
+    TraitUnitsCache = {},
+    UnitByUuidCache = {},
+    IgnoredTraitsCache = {},
+    TotalTraitRolls = 0,
+    TraitRolling = false,
+    AutoRollingTraits = false,
+    ManualRollRequested = false,
+    SyncSkipRequested = false,
+    ForceUnitRefresh = false,
+    LastTraitRollAt = 0,
+    LastTraitRollSeq = 0,
+    LastReceivedTrait = "",
+    LastReceivedUnitId = "",
+    SessionTraitRolls = 0,
+    TraitStatusMsg = "Select a unit & highlight Keep trait(s)",
+    TraitStatusCol = "sub",
+    TraitUnitSearch = "",
     CurrencyCache = {},
     CachedReplicaData = nil,
     Connections = {},
@@ -407,6 +469,9 @@ local Config = {
     SummonDelay = 0.1,
     ShowOffSale = false,
     AutoDismissPopup = true,
+    KeepTraits = {},
+    SelectedTraitUnitId = "",
+    TraitRollDelay = 0.1,
     FPSCap = 60,
     AntiAFK = true,
     AntiAFKMode = "Combo (All Safe)",
@@ -432,6 +497,21 @@ local function loadConfig()
     end
     if type(s.SummonDelay) == "number" then
         Config.SummonDelay = math.clamp(math.floor(s.SummonDelay * 1000 + 0.5) / 1000, 0.0, 60.0)
+    end
+    if type(s.KeepTraits) == "table" then
+        local kt = {}
+        for k, v in pairs(s.KeepTraits) do
+            if type(k) == "string" and v == true then
+                kt[k] = true
+            end
+        end
+        Config.KeepTraits = kt
+    end
+    if type(s.SelectedTraitUnitId) == "string" then
+        Config.SelectedTraitUnitId = s.SelectedTraitUnitId
+    end
+    if type(s.TraitRollDelay) == "number" then
+        Config.TraitRollDelay = math.clamp(math.floor(s.TraitRollDelay * 1000 + 0.5) / 1000, 0.05, 5.0)
     end
     if type(s.FPSCap) == "number" then
         Config.FPSCap = math.clamp(math.floor(s.FPSCap + 0.5), 1, 60)
@@ -624,6 +704,425 @@ local function getCachedCurrency(currencyKey)
     return math.floor(tonumber(Hub.CurrencyCache[currencyKey]) or 0)
 end
 
+-- ==================== DYNAMIC TRAITS & UNIT GROUPING ====================
+local TRAIT_ROLL_COST = 50
+local DEFAULT_RARITY_RANK = {
+    Godly = 6,
+    Insane = 6,
+    Mythic = 5,
+    Legendary = 4,
+    Epic = 3,
+    Rare = 2,
+    Common = 1,
+}
+local FALLBACK_RARITY_COLOR = {
+    Godly = Color3.fromRGB(255, 110, 220),
+    Insane = Color3.fromRGB(255, 95, 180),
+    Mythic = Color3.fromRGB(255, 130, 255),
+    Legendary = Color3.fromRGB(255, 185, 65),
+    Epic = Color3.fromRGB(168, 120, 248),
+    Rare = Color3.fromRGB(92, 185, 255),
+    Common = Color3.fromRGB(110, 200, 120),
+}
+
+local function setTraitStatus(msg, colKey)
+    Hub.TraitStatusMsg = tostring(msg or "")
+    Hub.TraitStatusCol = colKey or "sub"
+    Hub.UIDirty = true
+end
+
+local function getUnitDisplayName(unitKey)
+    if type(UnitsModule) == "table" and type(UnitsModule[unitKey]) == "table" then
+        local dn = UnitsModule[unitKey].DisplayName or UnitsModule[unitKey].Name
+        if type(dn) == "string" and dn ~= "" then
+            return dn
+        end
+    end
+    return tostring(unitKey or "Unknown")
+end
+
+local function rebuildTraitCatalog()
+    table.clear(Hub.TraitCatalog)
+    table.clear(Hub.TraitByKey)
+    if type(TraitsModule) ~= "table" then
+        return
+    end
+
+    local rarityCounts = {}
+    for _, def in pairs(TraitsModule) do
+        if type(def) == "table" then
+            local r = tostring(def.Rarity or "Common")
+            rarityCounts[r] = (rarityCounts[r] or 0) + 1
+        end
+    end
+
+    local data = getReplicaData()
+    local has2x = false
+    if data and type(data.Gamepasses) == "table" and data.Gamepasses["2xTraitLuck"] == true then
+        has2x = true
+    end
+
+    -- Exact chance calculation mirroring TraitController:GetTraitFrequencies
+    local pctByRarity = {}
+    if type(TraitRaritiesModule) == "table" then
+        for r, info in pairs(TraitRaritiesModule) do
+            if type(info) == "table" and type(info[1]) == "number" then
+                pctByRarity[r] = info[1]
+            end
+        end
+        if has2x then
+            local epicInfo = TraitRaritiesModule.Epic
+            local epicTier = (type(epicInfo) == "table" and tonumber(epicInfo[3])) or 3
+            local lowSum, highSum = 0, 0
+            local boosted = {}
+            for r, p in pairs(pctByRarity) do
+                local info = TraitRaritiesModule[r]
+                local tier = (type(info) == "table" and tonumber(info[3])) or 1
+                if tier >= epicTier then
+                    boosted[r] = true
+                    pctByRarity[r] = p * 2
+                    highSum = highSum + (p * 2)
+                else
+                    lowSum = lowSum + p
+                end
+            end
+            if lowSum > 0 then
+                local scale = (100 - highSum) / lowSum
+                for r, p in pairs(pctByRarity) do
+                    if not boosted[r] then
+                        pctByRarity[r] = p * scale
+                    end
+                end
+            end
+        end
+    end
+
+    for key, def in pairs(TraitsModule) do
+        if type(key) == "string" and type(def) == "table" then
+            local rar = tostring(def.Rarity or "Common")
+            local trInfo = (type(TraitRaritiesModule) == "table" and TraitRaritiesModule[rar]) or nil
+            local rank = (type(trInfo) == "table" and tonumber(trInfo[3])) or DEFAULT_RARITY_RANK[rar] or 1
+            local col = nil
+            if type(trInfo) == "table" and typeof(trInfo[2]) == "Color3" then
+                col = trInfo[2]
+            else
+                col = FALLBACK_RARITY_COLOR[rar] or Color3.fromRGB(160, 170, 190)
+            end
+            local rPct = pctByRarity[rar]
+            local cnt = rarityCounts[rar] or 1
+            local chance = (type(rPct) == "number" and cnt > 0) and (rPct / cnt) or 0
+            local entry = {
+                key = key,
+                name = tostring(def.DisplayName or key),
+                rarity = rar,
+                rank = rank,
+                chance = chance,
+                color = col,
+                desc = tostring(def.Description or ""),
+            }
+            table.insert(Hub.TraitCatalog, entry)
+            Hub.TraitByKey[key] = entry
+        end
+    end
+
+    table.sort(Hub.TraitCatalog, function(a, b)
+        if a.rank ~= b.rank then
+            return a.rank > b.rank
+        end
+        return a.name:lower() < b.name:lower()
+    end)
+    Hub.TraitsDirty = true
+end
+
+local lastUnitSig = ""
+
+local function refreshTraitUnitsCache(force)
+    local data = getReplicaData()
+    if not data then
+        return
+    end
+
+    Hub.TotalTraitRolls = math.floor(tonumber(data.TraitRolls) or 0)
+    local newIgn = {}
+    if type(data.IgnoredTraits) == "table" then
+        for k, v in pairs(data.IgnoredTraits) do
+            if type(k) == "string" and v == true then
+                newIgn[k] = true
+            end
+        end
+    end
+    Hub.IgnoredTraitsCache = newIgn
+
+    local unitsTbl = data.Units
+    if type(unitsTbl) ~= "table" then
+        return
+    end
+
+    local groups = {}
+    local groupList = {}
+    local byUuid = {}
+    local sigParts = {}
+
+    for uid, u in pairs(unitsTbl) do
+        if type(u) == "table" then
+            local rawName = tostring(u.Name or "Unknown")
+            local displayName = getUnitDisplayName(rawName)
+            local trait = tostring(u.Trait or "")
+            local lvl = math.floor(tonumber(u.Level) or 1)
+            local equipped = (tonumber(u.Equipped) or 0) > 0
+            local locked = (u.Locked == true)
+
+            byUuid[uid] = {
+                uuid = uid,
+                name = rawName,
+                displayName = displayName,
+                trait = trait,
+                level = lvl,
+                equipped = equipped,
+                locked = locked,
+            }
+
+            local gKey = rawName .. "\0" .. trait
+            local g = groups[gKey]
+            if not g then
+                g = {
+                    groupKey = gKey,
+                    name = rawName,
+                    displayName = displayName,
+                    trait = trait,
+                    count = 0,
+                    equippedCount = 0,
+                    lockedCount = 0,
+                    sampleUuid = uid,
+                    sampleLevel = lvl,
+                    uuids = {},
+                }
+                groups[gKey] = g
+                table.insert(groupList, g)
+            end
+            g.count = g.count + 1
+            if equipped then
+                g.equippedCount = g.equippedCount + 1
+                -- Prefer an equipped copy as the group's default target
+                g.sampleUuid = uid
+                g.sampleLevel = lvl
+            elseif lvl > g.sampleLevel and g.equippedCount == 0 then
+                g.sampleUuid = uid
+                g.sampleLevel = lvl
+            end
+            if locked then
+                g.lockedCount = g.lockedCount + 1
+            end
+            table.insert(g.uuids, uid)
+        end
+    end
+
+    table.sort(groupList, function(a, b)
+        local ae = (a.equippedCount > 0) and 1 or 0
+        local be = (b.equippedCount > 0) and 1 or 0
+        if ae ~= be then
+            return ae > be
+        end
+        if a.displayName:lower() ~= b.displayName:lower() then
+            return a.displayName:lower() < b.displayName:lower()
+        end
+        if a.trait:lower() ~= b.trait:lower() then
+            return a.trait:lower() < b.trait:lower()
+        end
+        return a.groupKey < b.groupKey
+    end)
+
+    for _, g in ipairs(groupList) do
+        table.insert(sigParts, g.groupKey .. ":" .. tostring(g.count) .. ":" .. tostring(g.equippedCount))
+    end
+    local sig = table.concat(sigParts, "|")
+
+    Hub.UnitByUuidCache = byUuid
+    Hub.TraitUnitsCache = groupList
+
+    if force or sig ~= lastUnitSig then
+        lastUnitSig = sig
+        Hub.TraitUnitsDirty = true
+        Hub.UIDirty = true
+    end
+end
+
+local function hasAnyKeepTrait()
+    for _, v in pairs(Config.KeepTraits) do
+        if v == true then
+            return true
+        end
+    end
+    return false
+end
+
+local function syncIgnoredTraitsToServer()
+    resolveDeps(0)
+    if not SetIgnoredRF and not TraitService then
+        setTraitStatus("TraitService.SetIgnored not found.", "red")
+        addLog("Sync skip failed: SetIgnored remote missing.")
+        return false
+    end
+    local data = getReplicaData()
+    local curIgn = (data and type(data.IgnoredTraits) == "table" and data.IgnoredTraits) or {}
+    local changed = 0
+    for _, entry in ipairs(Hub.TraitCatalog) do
+        local wantIgnore = (Config.KeepTraits[entry.key] ~= true)
+        local isIgnored = (curIgn[entry.key] == true)
+        if wantIgnore ~= isIgnored then
+            local ok = pcall(function()
+                if SetIgnoredRF and SetIgnoredRF:IsA("RemoteFunction") then
+                    return SetIgnoredRF:InvokeServer(entry.key, wantIgnore)
+                elseif TraitService and type(TraitService.SetIgnored) == "function" then
+                    return TraitService:SetIgnored(entry.key, wantIgnore)
+                end
+            end)
+            if ok then
+                changed = changed + 1
+            end
+            task.wait(0.03)
+        end
+    end
+    refreshTraitUnitsCache(true)
+    local msg = string.format("Synced skip list to game (%d updated).", changed)
+    setTraitStatus(msg, "green")
+    addLog(msg)
+    return true
+end
+
+local function performTraitRollOnce(fromAuto)
+    if Hub.TraitRolling then
+        return false, "Busy"
+    end
+    resolveDeps(0)
+
+    local uid = Config.SelectedTraitUnitId
+    if uid == "" then
+        if fromAuto then Hub.AutoRollingTraits = false end
+        setTraitStatus("Select a unit from the list first.", "red")
+        return false, "No unit selected"
+    end
+
+    local data = getReplicaData()
+    local unitObj = data and type(data.Units) == "table" and data.Units[uid]
+    if type(unitObj) ~= "table" then
+        if fromAuto then Hub.AutoRollingTraits = false end
+        setTraitStatus("Selected unit not found — pick another.", "red")
+        refreshTraitUnitsCache(true)
+        return false, "Unit missing"
+    end
+
+    if fromAuto and not hasAnyKeepTrait() then
+        Hub.AutoRollingTraits = false
+        setTraitStatus("Highlight at least 1 KEEP trait first!", "amber")
+        addLog("Auto Trait Roll stopped: select at least 1 Keep trait.")
+        return false, "No keep trait"
+    end
+
+    -- ABSOLUTE PROTECTION: Never roll past any highlighted KEEP trait
+    local curTrait = tostring(unitObj.Trait or "")
+    if curTrait ~= "" and Config.KeepTraits[curTrait] == true then
+        if fromAuto then Hub.AutoRollingTraits = false end
+        local dName = getUnitDisplayName(unitObj.Name)
+        local msg = string.format("PROTECTED: %s already has KEEP trait '%s'!", dName, curTrait)
+        setTraitStatus(msg, "green")
+        addLog(msg)
+        return false, "Protected"
+    end
+
+    local gems = math.floor(tonumber(data.Gems) or 0)
+    if gems < TRAIT_ROLL_COST then
+        if fromAuto then Hub.AutoRollingTraits = false end
+        local msg = string.format("Stopped: low Gems (%s / %d).", formatNum(gems), TRAIT_ROLL_COST)
+        setTraitStatus(msg, "amber")
+        addLog(msg)
+        return false, "Low gems"
+    end
+
+    if not RollTraitRF and not TraitService then
+        if fromAuto then Hub.AutoRollingTraits = false end
+        setTraitStatus("TraitService.RollTrait remote missing.", "red")
+        return false, "Remote missing"
+    end
+
+    local seqBefore = Hub.LastTraitRollSeq
+    Hub.TraitRolling = true
+    Hub.LastTraitRollAt = os.clock()
+
+    local ok, err = pcall(function()
+        if RollTraitRF and RollTraitRF:IsA("RemoteFunction") then
+            return RollTraitRF:InvokeServer(uid)
+        elseif TraitService and type(TraitService.RollTrait) == "function" then
+            return TraitService:RollTrait(uid)
+        end
+    end)
+
+    if not ok then
+        Hub.TraitRolling = false
+        if fromAuto then Hub.AutoRollingTraits = false end
+        local msg = "Roll error (stopped safely): " .. tostring(err)
+        setTraitStatus(msg, "red")
+        addLog(msg)
+        return false, msg
+    end
+
+    -- Wait for EXACT result before ever rolling again (guarantees zero skipped Keep traits!)
+    local waitEnd = os.clock() + 2.5
+    local newTrait = ""
+    while os.clock() < waitEnd and isAlive() do
+        if Hub.LastTraitRollSeq > seqBefore and (Hub.LastReceivedUnitId == "" or Hub.LastReceivedUnitId == uid) then
+            newTrait = Hub.LastReceivedTrait
+            break
+        end
+        local uNow = data.Units and data.Units[uid]
+        if uNow and tostring(uNow.Trait or "") ~= curTrait then
+            newTrait = tostring(uNow.Trait or "")
+            break
+        end
+        task.wait(0.02)
+    end
+
+    Hub.TraitRolling = false
+    Hub.LastTraitRollAt = os.clock()
+    Hub.SessionTraitRolls = Hub.SessionTraitRolls + 1
+    refreshTraitUnitsCache(true)
+
+    if newTrait == "" then
+        local uCheck = data.Units and data.Units[uid]
+        newTrait = uCheck and tostring(uCheck.Trait or "") or ""
+        if Hub.LastTraitRollSeq == seqBefore and newTrait == curTrait then
+            if fromAuto then Hub.AutoRollingTraits = false end
+            setTraitStatus("No roll result received — stopped safely.", "amber")
+            addLog("Trait roll timeout — stopped auto-roll to protect unit.")
+            return false, "Timeout"
+        end
+    end
+
+    local dName = getUnitDisplayName(unitObj.Name)
+    if newTrait ~= "" and Config.KeepTraits[newTrait] == true then
+        Hub.AutoRollingTraits = false
+        local msg = string.format("HIT KEEP '%s' on %s (roll #%d)!", newTrait, dName, Hub.SessionTraitRolls)
+        setTraitStatus(msg, "green")
+        addLog(msg)
+        pcall(function()
+            StarterGui:SetCore("SendNotification", {
+                Title = "Trait Hit!",
+                Text = string.format("%s -> %s", dName, newTrait),
+                Duration = 6,
+            })
+        end)
+        return true, "KeepHit"
+    end
+
+    setTraitStatus(string.format("Rolled '%s' (skip) · #%d", newTrait ~= "" and newTrait or "None", Hub.SessionTraitRolls), "sub")
+    if not fromAuto then
+        addLog(string.format("Rolled %s -> %s", dName, newTrait ~= "" and newTrait or "None"))
+    end
+    return true, "Skipped"
+end
+
+rebuildTraitCatalog()
+
 local function formatNum(n)
     local num = math.floor(tonumber(n) or 0)
     if num >= 1e9 then
@@ -796,6 +1295,28 @@ if CrateOpenedRE and CrateOpenedRE:IsA("RemoteEvent") then
         Hub.UIDirty = true
     end))
 end
+
+local function bindTraitReceivedEvent()
+    if ClientReceivedRollRE and ClientReceivedRollRE:IsA("RemoteEvent") and not Hub.TraitEventBound then
+        Hub.TraitEventBound = true
+        trackConn(ClientReceivedRollRE.OnClientEvent:Connect(function(winningTrait, unitId)
+            if not isAlive() then
+                return
+            end
+            local tName = tostring(winningTrait or "")
+            local uId = tostring(unitId or "")
+            Hub.LastReceivedTrait = tName
+            Hub.LastReceivedUnitId = uId
+            Hub.LastTraitRollSeq = Hub.LastTraitRollSeq + 1
+            if tName ~= "" and Config.KeepTraits[tName] == true and (uId == "" or uId == Config.SelectedTraitUnitId) then
+                Hub.AutoRollingTraits = false
+            end
+            Hub.TraitUnitsDirty = true
+            Hub.UIDirty = true
+        end))
+    end
+end
+bindTraitReceivedEvent()
 
 -- ==================== RESPONSIVE DARK UI (PC / Tablet / Mobile) ====================
 local UI = { Pages = {} }
@@ -1109,7 +1630,7 @@ TabLine.BackgroundColor3 = C.Stroke
 TabLine.BorderSizePixel = 0
 TabLine.Parent = TabBar
 
-local TabNames = { "Summon", "Crates", "Configs" }
+local TabNames = { "Summon", "Crates", "Traits", "Configs" }
 local TabButtons, TabUnderlines = {}, {}
 
 local Body = Instance.new("Frame")
@@ -1786,7 +2307,499 @@ local function refreshCrateListUI()
     end
 end
 
--- ==================== TAB 3: CONFIGS & LOGS ====================
+-- ==================== TAB 3: TRAITS (FAST ROLLER) ====================
+local TraitsPage = UI.Pages.Traits
+
+local TraitRollCard = createCard(TraitsPage, "Trait Roller (50 Gems / Roll)")
+
+local TraitStatsRow = Instance.new("Frame")
+TraitStatsRow.Size = UDim2.new(1, 0, 0, 44)
+TraitStatsRow.BackgroundTransparency = 1
+TraitStatsRow.Parent = TraitRollCard
+
+local TraitStatsLay = Instance.new("UIListLayout")
+TraitStatsLay.FillDirection = Enum.FillDirection.Horizontal
+TraitStatsLay.Padding = UDim.new(0, 6)
+TraitStatsLay.Parent = TraitStatsRow
+
+local function makeTraitStatBox(title, valColor)
+    local box = Instance.new("Frame")
+    box.Size = UDim2.new(1 / 3, -4, 1, 0)
+    box.BackgroundColor3 = C.Row
+    box.BorderSizePixel = 0
+    box.Parent = TraitStatsRow
+    addCorner(box, 6)
+    addStroke(box, C.Stroke, 1)
+
+    local tLbl = Instance.new("TextLabel")
+    tLbl.Size = UDim2.new(1, -10, 0, 13)
+    tLbl.Position = UDim2.fromOffset(7, 5)
+    tLbl.BackgroundTransparency = 1
+    tLbl.Font = Enum.Font.GothamBold
+    tLbl.TextSize = 9
+    tLbl.TextColor3 = C.Muted
+    tLbl.TextXAlignment = Enum.TextXAlignment.Left
+    tLbl.Text = title
+    tLbl.Parent = box
+
+    local vLbl = Instance.new("TextLabel")
+    vLbl.Size = UDim2.new(1, -10, 0, 18)
+    vLbl.Position = UDim2.fromOffset(7, 20)
+    vLbl.BackgroundTransparency = 1
+    vLbl.Font = Enum.Font.GothamBold
+    vLbl.TextSize = 14
+    vLbl.TextColor3 = valColor
+    vLbl.TextXAlignment = Enum.TextXAlignment.Left
+    vLbl.Text = "0"
+    vLbl.Parent = box
+    return vLbl
+end
+
+local TraitGemsLbl = makeTraitStatBox("GEMS", C.Accent)
+local TraitTotalLbl = makeTraitStatBox("TOTAL", C.Text)
+local TraitSessLbl = makeTraitStatBox("SESSION", C.Green)
+
+local TraitSelBox = Instance.new("Frame")
+TraitSelBox.Size = UDim2.new(1, 0, 0, 42)
+TraitSelBox.BackgroundColor3 = C.Row
+TraitSelBox.BorderSizePixel = 0
+TraitSelBox.Parent = TraitRollCard
+addCorner(TraitSelBox, 6)
+local TraitSelStroke = addStroke(TraitSelBox, C.Stroke, 1)
+
+local TraitSelTitle = Instance.new("TextLabel")
+TraitSelTitle.Size = UDim2.new(1, -16, 0, 18)
+TraitSelTitle.Position = UDim2.fromOffset(9, 5)
+TraitSelTitle.BackgroundTransparency = 1
+TraitSelTitle.Font = Enum.Font.GothamBold
+TraitSelTitle.TextSize = 12
+TraitSelTitle.TextColor3 = C.Text
+TraitSelTitle.TextXAlignment = Enum.TextXAlignment.Left
+TraitSelTitle.TextTruncate = Enum.TextTruncate.AtEnd
+TraitSelTitle.Text = "No unit selected"
+TraitSelTitle.Parent = TraitSelBox
+
+local TraitSelSub = Instance.new("TextLabel")
+TraitSelSub.Size = UDim2.new(1, -16, 0, 14)
+TraitSelSub.Position = UDim2.fromOffset(9, 23)
+TraitSelSub.BackgroundTransparency = 1
+TraitSelSub.Font = Enum.Font.Gotham
+TraitSelSub.TextSize = 10
+TraitSelSub.TextColor3 = C.Sub
+TraitSelSub.TextXAlignment = Enum.TextXAlignment.Left
+TraitSelSub.TextTruncate = Enum.TextTruncate.AtEnd
+TraitSelSub.Text = "Pick a unit group below"
+TraitSelSub.Parent = TraitSelBox
+
+local TraitStatusLbl = Instance.new("TextLabel")
+TraitStatusLbl.Size = UDim2.new(1, 0, 0, 16)
+TraitStatusLbl.BackgroundTransparency = 1
+TraitStatusLbl.Font = Enum.Font.GothamMedium
+TraitStatusLbl.TextSize = 10
+TraitStatusLbl.TextColor3 = C.Sub
+TraitStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+TraitStatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+TraitStatusLbl.Text = Hub.TraitStatusMsg
+TraitStatusLbl.Parent = TraitRollCard
+
+local TraitActionRow = Instance.new("Frame")
+TraitActionRow.Size = UDim2.new(1, 0, 0, 32)
+TraitActionRow.BackgroundTransparency = 1
+TraitActionRow.Parent = TraitRollCard
+
+local AutoRollBtn = Instance.new("TextButton")
+AutoRollBtn.Size = UDim2.new(0.58, -3, 1, 0)
+AutoRollBtn.BackgroundColor3 = C.Row
+AutoRollBtn.Font = Enum.Font.GothamBold
+AutoRollBtn.TextSize = 12
+AutoRollBtn.TextColor3 = C.Text
+AutoRollBtn.Text = "Auto Roll: OFF"
+AutoRollBtn.Parent = TraitActionRow
+addCorner(AutoRollBtn, 6)
+local AutoRollStroke = addStroke(AutoRollBtn, C.Stroke, 1)
+
+local RollOnceBtn = Instance.new("TextButton")
+RollOnceBtn.Size = UDim2.new(0.42, -3, 1, 0)
+RollOnceBtn.Position = UDim2.new(0.58, 3, 0, 0)
+RollOnceBtn.BackgroundColor3 = Color3.fromRGB(28, 62, 104)
+RollOnceBtn.Font = Enum.Font.GothamBold
+RollOnceBtn.TextSize = 12
+RollOnceBtn.TextColor3 = Color3.new(1, 1, 1)
+RollOnceBtn.Text = "Roll Once (50)"
+RollOnceBtn.Parent = TraitActionRow
+addCorner(RollOnceBtn, 6)
+addStroke(RollOnceBtn, C.Accent, 1)
+
+local TraitDelayRow = Instance.new("Frame")
+TraitDelayRow.Size = UDim2.new(1, 0, 0, 28)
+TraitDelayRow.BackgroundColor3 = C.Row
+TraitDelayRow.Parent = TraitRollCard
+addCorner(TraitDelayRow, 6)
+addStroke(TraitDelayRow, C.Stroke, 1)
+
+local TraitDelayLbl = Instance.new("TextLabel")
+TraitDelayLbl.Size = UDim2.new(0.58, -8, 1, 0)
+TraitDelayLbl.Position = UDim2.fromOffset(10, 0)
+TraitDelayLbl.BackgroundTransparency = 1
+TraitDelayLbl.Font = Enum.Font.GothamMedium
+TraitDelayLbl.TextSize = 11
+TraitDelayLbl.TextColor3 = C.Text
+TraitDelayLbl.TextXAlignment = Enum.TextXAlignment.Left
+TraitDelayLbl.Text = "Roll Delay (sec)"
+TraitDelayLbl.Parent = TraitDelayRow
+
+local TraitDelayBox = Instance.new("TextBox")
+TraitDelayBox.Size = UDim2.new(0.42, -8, 0, 20)
+TraitDelayBox.Position = UDim2.new(0.58, 2, 0.5, -10)
+TraitDelayBox.BackgroundColor3 = C.Bg
+TraitDelayBox.Font = Enum.Font.GothamBold
+TraitDelayBox.TextSize = 11
+TraitDelayBox.TextColor3 = C.Accent
+TraitDelayBox.ClearTextOnFocus = false
+TraitDelayBox.Text = string.format("%.2f", Config.TraitRollDelay)
+TraitDelayBox.Parent = TraitDelayRow
+addCorner(TraitDelayBox, 4)
+addStroke(TraitDelayBox, C.Stroke, 1)
+
+trackConn(AutoRollBtn.MouseButton1Click:Connect(function()
+    if Hub.AutoRollingTraits then
+        Hub.AutoRollingTraits = false
+        setTraitStatus("Auto Roll stopped.", "sub")
+        addLog("Auto Trait Roll -> OFF")
+    else
+        if Config.SelectedTraitUnitId == "" then
+            setTraitStatus("Select a unit from the list first.", "red")
+            return
+        end
+        if not hasAnyKeepTrait() then
+            setTraitStatus("Highlight at least 1 KEEP trait first!", "amber")
+            return
+        end
+        Hub.AutoRollingTraits = true
+        setTraitStatus("Auto Roll ON — waiting for KEEP trait...", "green")
+        addLog("Auto Trait Roll -> ON")
+    end
+end))
+
+trackConn(RollOnceBtn.MouseButton1Click:Connect(function()
+    Hub.ManualRollRequested = true
+end))
+
+trackConn(TraitDelayBox.FocusLost:Connect(function()
+    local parsed = tonumber(TraitDelayBox.Text)
+    if parsed then
+        Config.TraitRollDelay = math.clamp(math.floor(parsed * 1000 + 0.5) / 1000, 0.05, 5.0)
+        saveConfig()
+    end
+    TraitDelayBox.Text = string.format("%.2f", Config.TraitRollDelay)
+end))
+
+-- Card 2: Grouped Units List (Tower1 [Speed I] x5)
+local UnitsCard = createCard(TraitsPage, "Your Units (Grouped)")
+
+local UnitTopRow = Instance.new("Frame")
+UnitTopRow.Size = UDim2.new(1, 0, 0, 26)
+UnitTopRow.BackgroundTransparency = 1
+UnitTopRow.Parent = UnitsCard
+
+local UnitSearchBox = Instance.new("TextBox")
+UnitSearchBox.Size = UDim2.new(1, -68, 1, 0)
+UnitSearchBox.BackgroundColor3 = C.Row
+UnitSearchBox.Font = Enum.Font.Gotham
+UnitSearchBox.TextSize = 11
+UnitSearchBox.TextColor3 = C.Text
+UnitSearchBox.PlaceholderText = "Filter units or traits..."
+UnitSearchBox.ClearTextOnFocus = false
+UnitSearchBox.Text = ""
+UnitSearchBox.Parent = UnitTopRow
+addCorner(UnitSearchBox, 5)
+addStroke(UnitSearchBox, C.Stroke, 1)
+
+local UnitRefreshBtn = Instance.new("TextButton")
+UnitRefreshBtn.Size = UDim2.fromOffset(62, 26)
+UnitRefreshBtn.Position = UDim2.new(1, -62, 0, 0)
+UnitRefreshBtn.BackgroundColor3 = C.Row
+UnitRefreshBtn.Font = Enum.Font.GothamBold
+UnitRefreshBtn.TextSize = 10
+UnitRefreshBtn.TextColor3 = C.Text
+UnitRefreshBtn.Text = "Refresh"
+UnitRefreshBtn.Parent = UnitTopRow
+addCorner(UnitRefreshBtn, 5)
+addStroke(UnitRefreshBtn, C.Stroke, 1)
+
+local UnitsScroll = Instance.new("ScrollingFrame")
+UnitsScroll.Size = UDim2.new(1, 0, 0, 128)
+UnitsScroll.BackgroundColor3 = C.Bg
+UnitsScroll.BorderSizePixel = 0
+UnitsScroll.ScrollBarThickness = 4
+UnitsScroll.ScrollBarImageColor3 = C.Accent
+UnitsScroll.CanvasSize = UDim2.fromOffset(0, 0)
+UnitsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+UnitsScroll.Parent = UnitsCard
+addCorner(UnitsScroll, 6)
+addStroke(UnitsScroll, C.Stroke, 1)
+
+local uPad = Instance.new("UIPadding")
+uPad.PaddingTop, uPad.PaddingBottom, uPad.PaddingLeft, uPad.PaddingRight = UDim.new(0, 4), UDim.new(0, 4), UDim.new(0, 4), UDim.new(0, 6)
+uPad.Parent = UnitsScroll
+local uLay = Instance.new("UIListLayout")
+uLay.Padding = UDim.new(0, 3)
+uLay.SortOrder = Enum.SortOrder.LayoutOrder
+uLay.Parent = UnitsScroll
+
+local function refreshTraitUnitsUI()
+    for _, ch in ipairs(UnitsScroll:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    local q = Hub.TraitUnitSearch:lower()
+    local shown = 0
+    local selInfo = Hub.UnitByUuidCache[Config.SelectedTraitUnitId]
+    local selGroupKey = selInfo and (selInfo.name .. "\0" .. selInfo.trait) or ""
+
+    for _, g in ipairs(Hub.TraitUnitsCache) do
+        local labelTxt = g.displayName .. " " .. (g.trait ~= "" and g.trait or "no trait")
+        if q == "" or labelTxt:lower():find(q, 1, true) then
+            shown = shown + 1
+            local isSel = (g.groupKey == selGroupKey)
+            local isKeep = (g.trait ~= "" and Config.KeepTraits[g.trait] == true)
+            local row = Instance.new("TextButton")
+            row.LayoutOrder = shown
+            row.Size = UDim2.new(1, -4, 0, 30)
+            row.BackgroundColor3 = isSel and Color3.fromRGB(28, 52, 92) or (isKeep and Color3.fromRGB(22, 48, 38) or C.Row)
+            row.Text = ""
+            row.AutoButtonColor = false
+            row.Parent = UnitsScroll
+            addCorner(row, 5)
+            addStroke(row, isSel and C.Accent or (isKeep and C.Green or C.Stroke), 1)
+
+            local prefix = (g.equippedCount > 0) and "★ " or ""
+            local tTag = (g.trait ~= "") and g.trait or "No Trait"
+            local nLbl = Instance.new("TextLabel")
+            nLbl.Size = UDim2.new(1, -52, 1, 0)
+            nLbl.Position = UDim2.fromOffset(8, 0)
+            nLbl.BackgroundTransparency = 1
+            nLbl.Font = Enum.Font.GothamMedium
+            nLbl.TextSize = 11
+            nLbl.TextColor3 = isSel and Color3.new(1, 1, 1) or C.Text
+            nLbl.TextXAlignment = Enum.TextXAlignment.Left
+            nLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            nLbl.Text = string.format("%s%s  [%s]", prefix, g.displayName, tTag)
+            nLbl.Parent = row
+
+            local cLbl = Instance.new("TextLabel")
+            cLbl.Size = UDim2.fromOffset(38, 18)
+            cLbl.Position = UDim2.new(1, -44, 0.5, -9)
+            cLbl.BackgroundColor3 = isKeep and C.Green or C.Bg
+            cLbl.Font = Enum.Font.GothamBold
+            cLbl.TextSize = 10
+            cLbl.TextColor3 = isKeep and Color3.new(1, 1, 1) or C.Accent
+            cLbl.Text = "x" .. tostring(g.count)
+            cLbl.Parent = row
+            addCorner(cLbl, 4)
+
+            trackConn(row.MouseButton1Click:Connect(function()
+                Config.SelectedTraitUnitId = g.sampleUuid
+                saveConfig()
+                local tDisp = (g.trait ~= "") and g.trait or "No Trait"
+                setTraitStatus(string.format("Selected %s [%s] (x%d)", g.displayName, tDisp, g.count), "sub")
+                addLog(string.format("Trait target: %s [%s] (x%d)", g.displayName, tDisp, g.count))
+                Hub.TraitUnitsDirty = true
+                Hub.UIDirty = true
+            end))
+        end
+    end
+
+    if shown == 0 then
+        local e = Instance.new("TextLabel")
+        e.Size = UDim2.new(1, 0, 0, 24)
+        e.BackgroundTransparency = 1
+        e.Font = Enum.Font.Gotham
+        e.TextSize = 11
+        e.TextColor3 = C.Muted
+        e.Text = (q == "") and "No units loaded yet — tap Refresh" or "No units match filter"
+        e.Parent = UnitsScroll
+    end
+end
+
+trackConn(UnitSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    Hub.TraitUnitSearch = UnitSearchBox.Text
+    Hub.TraitUnitsDirty = true
+end))
+trackConn(UnitRefreshBtn.MouseButton1Click:Connect(function()
+    Hub.ForceUnitRefresh = true
+end))
+
+-- Card 3: Keep Traits (Multi-Select, Highlighted, Never Skipped)
+local KeepCard = createCard(TraitsPage, "Keep Traits (Highlighted = Never Skip)")
+
+local KeepBtnRow = Instance.new("Frame")
+KeepBtnRow.Size = UDim2.new(1, 0, 0, 26)
+KeepBtnRow.BackgroundTransparency = 1
+KeepBtnRow.Parent = KeepCard
+
+local KeepBtnLay = Instance.new("UIListLayout")
+KeepBtnLay.FillDirection = Enum.FillDirection.Horizontal
+KeepBtnLay.Padding = UDim.new(0, 4)
+KeepBtnLay.Parent = KeepBtnRow
+
+for _, pDef in ipairs({
+    { L = "Mythic+", Col = Color3.fromRGB(98, 42, 128), F = function()
+        table.clear(Config.KeepTraits)
+        for _, t in ipairs(Hub.TraitCatalog) do
+            if t.rank >= 5 then Config.KeepTraits[t.key] = true end
+        end
+        saveConfig(); Hub.TraitsDirty = true; Hub.TraitUnitsDirty = true
+        setTraitStatus("Keep set to Mythic+ (Godly & Mythic).", "green")
+    end },
+    { L = "Leg+", Col = Color3.fromRGB(118, 78, 24), F = function()
+        table.clear(Config.KeepTraits)
+        for _, t in ipairs(Hub.TraitCatalog) do
+            if t.rank >= 4 then Config.KeepTraits[t.key] = true end
+        end
+        saveConfig(); Hub.TraitsDirty = true; Hub.TraitUnitsDirty = true
+        setTraitStatus("Keep set to Legendary+.", "green")
+    end },
+    { L = "Clear", Col = C.Row, F = function()
+        table.clear(Config.KeepTraits)
+        Hub.AutoRollingTraits = false
+        saveConfig(); Hub.TraitsDirty = true; Hub.TraitUnitsDirty = true
+        setTraitStatus("Cleared Keep list.", "sub")
+    end },
+    { L = "Sync Skip", Col = Color3.fromRGB(28, 62, 104), F = function()
+        Hub.SyncSkipRequested = true
+        setTraitStatus("Syncing skip list to game...", "sub")
+    end },
+}) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.25, -3, 1, 0)
+    b.BackgroundColor3 = pDef.Col
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 10
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Text = pDef.L
+    b.Parent = KeepBtnRow
+    addCorner(b, 5)
+    addStroke(b, C.Stroke, 1)
+    trackConn(b.MouseButton1Click:Connect(pDef.F))
+end
+
+local TraitsScroll = Instance.new("ScrollingFrame")
+TraitsScroll.Size = UDim2.new(1, 0, 0, 178)
+TraitsScroll.BackgroundColor3 = C.Bg
+TraitsScroll.BorderSizePixel = 0
+TraitsScroll.ScrollBarThickness = 4
+TraitsScroll.ScrollBarImageColor3 = C.Accent
+TraitsScroll.CanvasSize = UDim2.fromOffset(0, 0)
+TraitsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+TraitsScroll.Parent = KeepCard
+addCorner(TraitsScroll, 6)
+addStroke(TraitsScroll, C.Stroke, 1)
+
+local trPad = Instance.new("UIPadding")
+trPad.PaddingTop, trPad.PaddingBottom, trPad.PaddingLeft, trPad.PaddingRight = UDim.new(0, 4), UDim.new(0, 4), UDim.new(0, 4), UDim.new(0, 6)
+trPad.Parent = TraitsScroll
+local trLay = Instance.new("UIListLayout")
+trLay.Padding = UDim.new(0, 3)
+trLay.SortOrder = Enum.SortOrder.LayoutOrder
+trLay.Parent = TraitsScroll
+
+local function refreshTraitsListUI()
+    for _, ch in ipairs(TraitsScroll:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    if #Hub.TraitCatalog == 0 then
+        local e = Instance.new("TextLabel")
+        e.Size = UDim2.new(1, 0, 0, 24)
+        e.BackgroundTransparency = 1
+        e.Font = Enum.Font.Gotham
+        e.TextSize = 11
+        e.TextColor3 = C.Muted
+        e.Text = "Loading Index.Traits..."
+        e.Parent = TraitsScroll
+        return
+    end
+
+    for i, entry in ipairs(Hub.TraitCatalog) do
+        local isKeep = (Config.KeepTraits[entry.key] == true)
+        local row = Instance.new("TextButton")
+        row.LayoutOrder = i
+        row.Size = UDim2.new(1, -4, 0, 34)
+        row.BackgroundColor3 = isKeep and Color3.fromRGB(22, 54, 42) or C.Row
+        row.Text = ""
+        row.AutoButtonColor = false
+        row.Parent = TraitsScroll
+        addCorner(row, 5)
+        addStroke(row, isKeep and C.Green or C.Stroke, isKeep and 1.5 or 1)
+
+        local stripe = Instance.new("Frame")
+        stripe.Size = UDim2.new(0, 4, 1, -8)
+        stripe.Position = UDim2.fromOffset(4, 4)
+        stripe.BackgroundColor3 = entry.color
+        stripe.BorderSizePixel = 0
+        stripe.Parent = row
+        addCorner(stripe, 2)
+
+        local nmLbl = Instance.new("TextLabel")
+        nmLbl.Size = UDim2.new(1, -76, 0, 16)
+        nmLbl.Position = UDim2.fromOffset(14, 3)
+        nmLbl.BackgroundTransparency = 1
+        nmLbl.Font = Enum.Font.GothamBold
+        nmLbl.TextSize = 11
+        nmLbl.TextColor3 = isKeep and Color3.fromRGB(190, 255, 222) or C.Text
+        nmLbl.TextXAlignment = Enum.TextXAlignment.Left
+        nmLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        nmLbl.Text = entry.name
+        nmLbl.Parent = row
+
+        local subLbl = Instance.new("TextLabel")
+        subLbl.Size = UDim2.new(1, -76, 0, 13)
+        subLbl.Position = UDim2.fromOffset(14, 18)
+        subLbl.BackgroundTransparency = 1
+        subLbl.Font = Enum.Font.Gotham
+        subLbl.TextSize = 9
+        subLbl.TextColor3 = C.Sub
+        subLbl.TextXAlignment = Enum.TextXAlignment.Left
+        subLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        if entry.chance > 0 then
+            subLbl.Text = string.format("%s · %.2f%%", entry.rarity, entry.chance)
+        else
+            subLbl.Text = entry.rarity
+        end
+        subLbl.Parent = row
+
+        local pill = Instance.new("TextLabel")
+        pill.Size = UDim2.fromOffset(52, 20)
+        pill.Position = UDim2.new(1, -58, 0.5, -10)
+        pill.BackgroundColor3 = isKeep and C.Green or C.Bg
+        pill.Font = Enum.Font.GothamBold
+        pill.TextSize = 10
+        pill.TextColor3 = isKeep and Color3.new(1, 1, 1) or C.Muted
+        pill.Text = isKeep and "KEEP" or "SKIP"
+        pill.Parent = row
+        addCorner(pill, 4)
+
+        trackConn(row.MouseButton1Click:Connect(function()
+            if Config.KeepTraits[entry.key] == true then
+                Config.KeepTraits[entry.key] = nil
+                addLog("Trait -> SKIP: " .. entry.name)
+            else
+                Config.KeepTraits[entry.key] = true
+                addLog("Trait -> KEEP (protected): " .. entry.name)
+                -- Immediately disarm auto-roll if current selected unit already has it!
+                local sel = Hub.UnitByUuidCache[Config.SelectedTraitUnitId]
+                if sel and sel.trait == entry.key and Hub.AutoRollingTraits then
+                    Hub.AutoRollingTraits = false
+                    setTraitStatus("STOPPED — selected unit has KEEP trait '" .. entry.name .. "'!", "green")
+                end
+            end
+            saveConfig()
+            Hub.TraitsDirty = true
+            Hub.TraitUnitsDirty = true
+        end))
+    end
+end
+
+-- ==================== TAB 4: CONFIGS & LOGS ====================
 local ConfigsPage = UI.Pages.Configs
 
 local AcctCard = createCard(ConfigsPage, "Account")
@@ -1960,8 +2973,38 @@ function UI.RefreshAll()
     end
     paintAmtBtns()
 
-    StatusDot.BackgroundColor3 = Hub.Summoning and C.Amber or (Config.AutoSummon and C.Green or C.Muted)
-    MiniPill.Text = string.format("%s %s  |  %s", curName, formatNum(curBal), Config.AutoSummon and "ON" or "IDLE")
+    StatusDot.BackgroundColor3 = (Hub.Summoning or Hub.TraitRolling) and C.Amber or ((Config.AutoSummon or Hub.AutoRollingTraits) and C.Green or C.Muted)
+    MiniPill.Text = string.format("%s %s  |  %s", curName, formatNum(curBal), (Config.AutoSummon or Hub.AutoRollingTraits) and "ON" or "IDLE")
+
+    -- Traits tab live cache updates
+    if TraitGemsLbl then
+        TraitGemsLbl.Text = formatNum(gemsBal)
+        TraitTotalLbl.Text = formatNum(Hub.TotalTraitRolls)
+        TraitSessLbl.Text = tostring(Hub.SessionTraitRolls)
+
+        local sel = Hub.UnitByUuidCache[Config.SelectedTraitUnitId]
+        if sel then
+            local tName = (sel.trait ~= "") and sel.trait or "No Trait"
+            local isKeep = (sel.trait ~= "" and Config.KeepTraits[sel.trait] == true)
+            TraitSelTitle.Text = string.format("%s  [%s]", sel.displayName, tName)
+            TraitSelTitle.TextColor3 = isKeep and Color3.fromRGB(140, 255, 198) or C.Text
+            TraitSelSub.Text = string.format("Lvl %d%s%s  ·  %s", sel.level, sel.equipped and " · Equipped" or "", sel.locked and " · Locked" or "", isKeep and "PROTECTED (KEEP)" or "Will roll until KEEP")
+            TraitSelStroke.Color = isKeep and C.Green or C.Stroke
+        else
+            TraitSelTitle.Text = "No unit selected"
+            TraitSelTitle.TextColor3 = C.Muted
+            TraitSelSub.Text = "Tap a unit group below"
+            TraitSelStroke.Color = C.Stroke
+        end
+
+        local colMap = { green = C.Green, amber = C.Amber, red = C.Red, sub = C.Sub }
+        TraitStatusLbl.Text = Hub.TraitStatusMsg
+        TraitStatusLbl.TextColor3 = colMap[Hub.TraitStatusCol] or C.Sub
+
+        AutoRollBtn.Text = Hub.AutoRollingTraits and "Auto Roll: ON (Stop)" or "Auto Roll: OFF"
+        AutoRollBtn.BackgroundColor3 = Hub.AutoRollingTraits and Color3.fromRGB(28, 108, 74) or C.Row
+        AutoRollStroke.Color = Hub.AutoRollingTraits and C.Green or C.Stroke
+    end
 
     LogBox.Text = table.concat(Hub.Logs, "\n")
     if #Hub.Logs > 0 then
@@ -1972,6 +3015,16 @@ end
 function UI.RefreshCrates()
     if not isAlive() then return end
     refreshCrateListUI()
+end
+
+function UI.RefreshTraits()
+    if not isAlive() then return end
+    refreshTraitsListUI()
+end
+
+function UI.RefreshTraitUnits()
+    if not isAlive() then return end
+    refreshTraitUnitsUI()
 end
 
 switchTab("Summon")
@@ -2057,22 +3110,36 @@ spawnTracked(function()
             Hub.CratesDirty = false
             pcall(UI.RefreshCrates)
         end
+        if Hub.TraitsDirty then
+            Hub.TraitsDirty = false
+            pcall(UI.RefreshTraits)
+        end
+        if Hub.TraitUnitsDirty then
+            Hub.TraitUnitsDirty = false
+            pcall(UI.RefreshTraitUnits)
+        end
         if Hub.UIDirty then
             Hub.UIDirty = false
             pcall(UI.RefreshAll)
         else
             pcall(UI.RefreshAll)
         end
-        task.wait(0.45)
+        task.wait(0.35)
     end
 end)
 
 -- Background Automation Loop (sole owner of Replica / Remote calls)
 spawnTracked(function()
+    pcall(resolveDeps, 0)
+    pcall(bindTraitReceivedEvent)
+    if #Hub.TraitCatalog == 0 then pcall(rebuildTraitCatalog) end
     pcall(refreshCurrencyCache)
+    pcall(refreshTraitUnitsCache, true)
     local entry = Hub.CrateByKey[Config.SelectedCrate]
-    addLog(string.format("Ready (%s | %d crates | Selected: %s)", ACCOUNT_NAME, #Hub.CrateCatalog, entry and entry.name or Config.SelectedCrate))
+    addLog(string.format("Ready (%s | %d crates | %d traits | Selected: %s)", ACCOUNT_NAME, #Hub.CrateCatalog, #Hub.TraitCatalog, entry and entry.name or Config.SelectedCrate))
     Hub.CratesDirty = true
+    Hub.TraitsDirty = true
+    Hub.TraitUnitsDirty = true
     Hub.UIDirty = true
 
     pcall(function()
@@ -2090,7 +3157,41 @@ spawnTracked(function()
     while isAlive() do
         if (os.clock() - lastCache) >= 0.6 then
             lastCache = os.clock()
+            pcall(resolveDeps, 0)
+            pcall(bindTraitReceivedEvent)
+            if #Hub.TraitCatalog == 0 then pcall(rebuildTraitCatalog) end
             pcall(refreshCurrencyCache)
+            pcall(refreshTraitUnitsCache, false)
+        end
+
+        if Hub.ForceUnitRefresh then
+            Hub.ForceUnitRefresh = false
+            pcall(rebuildTraitCatalog)
+            pcall(refreshTraitUnitsCache, true)
+            setTraitStatus(string.format("Refreshed: %d unit groups, %d traits.", #Hub.TraitUnitsCache, #Hub.TraitCatalog), "sub")
+        end
+
+        if Hub.SyncSkipRequested then
+            Hub.SyncSkipRequested = false
+            pcall(syncIgnoredTraitsToServer)
+        end
+
+        if Hub.ManualRollRequested and not Hub.TraitRolling then
+            Hub.ManualRollRequested = false
+            pcall(performTraitRollOnce, false)
+        end
+
+        if Hub.AutoRollingTraits and not Hub.TraitRolling then
+            local elapsedT = os.clock() - Hub.LastTraitRollAt
+            if elapsedT >= Config.TraitRollDelay then
+                local okT, errT = pcall(performTraitRollOnce, true)
+                if not okT then
+                    Hub.TraitRolling = false
+                    Hub.AutoRollingTraits = false
+                    setTraitStatus("Roll error — stopped safely.", "red")
+                    addLog("Trait roll error: " .. tostring(errT))
+                end
+            end
         end
 
         if (os.clock() - lastFpsKeep) >= 0.6 then
