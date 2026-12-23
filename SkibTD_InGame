@@ -270,12 +270,29 @@ local function safeRequire(inst)
     return ok and mod or nil
 end
 
-local UnitsModule, UIRendering, UnitRendering
-local PlaceUnitRF, UpgradeUnitRF, DeleteUnitRF, ChangeTargetRF
-local UnitPlacedRE, UnitUpgradedRE, UnitSoldRE, TargetChangedRE
+local UnitsModule, AbilitiesModule, UIRendering, UnitRendering
+local PlaceUnitRF, UpgradeUnitRF, DeleteUnitRF, ChangeTargetRF, UseAbilityRF
+local UnitPlacedRE, UnitUpgradedRE, UnitSoldRE, TargetChangedRE, AbilityUsedRE
 local ReturnLobbyRE
 
+local lastDepsScanAt = 0
+
 local function resolveDeps(maxWaitSec)
+    local now = os.clock()
+    if (maxWaitSec or 0) <= 0 then
+        local allReady = UnitsModule and AbilitiesModule and UnitRendering
+            and PlaceUnitRF and UpgradeUnitRF and DeleteUnitRF and ChangeTargetRF and UseAbilityRF
+            and UnitPlacedRE and UnitUpgradedRE and UnitSoldRE and TargetChangedRE and AbilityUsedRE
+            and ReturnLobbyRE
+        if allReady then
+            return
+        end
+        if (now - lastDepsScanAt) < 2.0 then
+            return
+        end
+    end
+    lastDepsScanAt = now
+
     local deadline = os.clock() + (tonumber(maxWaitSec) or 0)
     while true do
         local idx = ReplicatedStorage:FindFirstChild("Index")
@@ -284,6 +301,9 @@ local function resolveDeps(maxWaitSec)
 
         if not UnitsModule and idx then
             UnitsModule = safeRequire(idx:FindFirstChild("Units"))
+        end
+        if not AbilitiesModule and idx then
+            AbilitiesModule = safeRequire(idx:FindFirstChild("Abilities"))
         end
         if not UIRendering and src and src:FindFirstChild("Rendering") then
             UIRendering = safeRequire(src.Rendering:FindFirstChild("UserInterfaceRendering"))
@@ -302,12 +322,14 @@ local function resolveDeps(maxWaitSec)
                         UpgradeUnitRF = UpgradeUnitRF or rf:FindFirstChild("UpgradeUnit")
                         DeleteUnitRF = DeleteUnitRF or rf:FindFirstChild("DeleteUnit")
                         ChangeTargetRF = ChangeTargetRF or rf:FindFirstChild("ChangeTargetMode")
+                        UseAbilityRF = UseAbilityRF or rf:FindFirstChild("UseAbility")
                     end
                     if re then
                         UnitPlacedRE = UnitPlacedRE or re:FindFirstChild("UnitPlaced")
                         UnitUpgradedRE = UnitUpgradedRE or re:FindFirstChild("UnitUpgraded")
                         UnitSoldRE = UnitSoldRE or re:FindFirstChild("UnitSold")
                         TargetChangedRE = TargetChangedRE or re:FindFirstChild("TargetModeChanged")
+                        AbilityUsedRE = AbilityUsedRE or re:FindFirstChild("AbilityUsed")
                     end
                 elseif d.Name == "GameMatchService" and d:IsA("Folder") then
                     local re = d:FindFirstChild("RE")
@@ -334,7 +356,7 @@ local TIMING_MODES = {
     "Exact (Wave + Time)",
 }
 
-local END_ACTIONS = { "Replay", "Leave", "None" }
+local END_ACTIONS = { "Replay", "Next", "Leave", "None" }
 local SPEED_OPTIONS = { "Off", "1x", "1.5x", "2x" }
 local SPEED_TO_NUM = { ["1x"] = 1, ["1.5x"] = 1.5, ["2x"] = 2 }
 
@@ -354,6 +376,11 @@ local Hub = {
     StepIdToLevel = {},
     StepIdToUnitName = {},
     UIDToInfo = {},
+    RecentSoldEvents = {},
+    AbilityCooldowns = {},
+    GlobalAbilityCooldowns = {},
+    AbilityBusy = false,
+    AbilitiesUsed = 0,
     SkippedSteps = {},
     MatchEnded = false,
     MatchStartTime = nil,
@@ -373,6 +400,8 @@ local Hub = {
         Speed = 1,
         AutoSkip = false,
         GameOver = false,
+        AbilityUnitCount = 0,
+        AbilitiesUsed = 0,
     },
     Connections = {},
     Threads = {},
@@ -414,6 +443,8 @@ local Config = {
     EndDelaySec = 1.5,
     TargetSpeed = "Off",
     AutoSkipWaves = false,
+    AutoAbilities = false,
+    SkipPositionalAbilities = true,
     LastMacroName = "default",
     FPSCap = 60,
     AntiAFK = true,
@@ -428,7 +459,7 @@ local function loadConfig()
     if type(s.TimingMode) == "string" and table.find(TIMING_MODES, s.TimingMode) then
         Config.TimingMode = s.TimingMode
     end
-    for _, k in ipairs({ "AutoPlayMacro", "AllowNearbyFallback", "SkipMissingUnits", "AutoReplay", "AutoSkipWaves", "AntiAFK" }) do
+    for _, k in ipairs({ "AutoPlayMacro", "AllowNearbyFallback", "SkipMissingUnits", "AutoReplay", "AutoSkipWaves", "AutoAbilities", "SkipPositionalAbilities", "AntiAFK" }) do
         if type(s[k]) == "boolean" then Config[k] = s[k] end
     end
     if type(s.EndAction) == "string" and table.find(END_ACTIONS, s.EndAction) then
@@ -852,6 +883,9 @@ local function isMyUnit(unitObj)
     return owner == nil -- solo match fallback
 end
 
+-- Disarm any leftover __namecall callback from an older session without installing a hook
+ENV.__SKIBTD_IG_NAMECALL_CB = nil
+
 local function bindUnitEvents()
     if UnitPlacedRE and UnitPlacedRE:IsA("RemoteEvent") and not Hub.BoundRemotes[UnitPlacedRE] then
         Hub.BoundRemotes[UnitPlacedRE] = true
@@ -944,22 +978,53 @@ local function bindUnitEvents()
             local stepId = Hub.UIDToStepId[uid]
             local info = Hub.UIDToInfo[uid]
             Hub.UIDToInfo[uid] = nil
+            Hub.AbilityCooldowns[uid] = nil
             Hub.UIDToStepId[uid] = nil
             if stepId and Hub.StepIdToUID[stepId] == uid then
                 Hub.StepIdToUID[stepId] = nil
             end
-            if Hub.Recording and not Hub.Playing and stepId and not Hub.Display.GameOver then
+
+            if not (Hub.Recording and not Hub.Playing and stepId and not Hub.Display.GameOver and Hub.Display.Wave >= 1) then
+                return
+            end
+
+            -- Zero-hook guard: wait briefly so GameOver UI updates and detect simultaneous server wipes
+            local sellWave = math.max(1, Hub.Display.Wave)
+            local sellTime = math.floor(getMatchElapsed() * 100 + 0.5) / 100
+            local sellTower = info and info.id or "?"
+            local now = os.clock()
+            table.insert(Hub.RecentSoldEvents, now)
+
+            spawnTracked(function()
+                task.wait(0.65)
+                if not isAlive() or not Hub.Recording or Hub.Playing then return end
+                pcall(readWaveAndEndState)
+                if Hub.Display.GameOver or Hub.Display.Wave < 1 then
+                    return
+                end
+                local burst = 0
+                for i = #Hub.RecentSoldEvents, 1, -1 do
+                    local ts = Hub.RecentSoldEvents[i]
+                    if math.abs(ts - now) <= 0.45 then
+                        burst = burst + 1
+                    elseif (os.clock() - ts) > 1.5 then
+                        table.remove(Hub.RecentSoldEvents, i)
+                    end
+                end
+                if burst >= 2 then
+                    return -- Simultaneous multi-unit wipe
+                end
                 table.insert(Hub.MacroSteps, {
                     action = "Sell",
                     unit = stepId,
-                    tower = info and info.id or "?",
-                    wave = math.max(1, Hub.Display.Wave),
-                    time = math.floor(getMatchElapsed() * 100 + 0.5) / 100,
+                    tower = sellTower,
+                    wave = sellWave,
+                    time = sellTime,
                 })
-                addLog(string.format("Rec: Sell #%d (W%d @ %.1fs)", stepId, math.max(1, Hub.Display.Wave), getMatchElapsed()))
+                addLog(string.format("Rec: Sell #%d (W%d @ %.1fs)", stepId, sellWave, sellTime))
                 Hub.StepsDirty = true
                 Hub.UIDirty = true
-            end
+            end)
         end))
     end
 
@@ -983,6 +1048,171 @@ local function bindUnitEvents()
                 Hub.UIDirty = true
             end
         end))
+    end
+    if AbilityUsedRE and AbilityUsedRE:IsA("RemoteEvent") and not Hub.BoundRemotes[AbilityUsedRE] then
+        Hub.BoundRemotes[AbilityUsedRE] = true
+        trackConn(AbilityUsedRE.OnClientEvent:Connect(function(uid, abIdx)
+            if not isAlive() then return end
+            local info = Hub.UIDToInfo[uid]
+            local uId = info and info.id or ""
+            local idxNum = tonumber(abIdx) or 1
+            if uId == "" or not UnitsModule or not AbilitiesModule then return end
+            local uDef = UnitsModule[uId]
+            if type(uDef) ~= "table" or uDef.Ability == nil then return end
+            local abId = (type(uDef.Ability) == "table") and uDef.Ability[idxNum] or uDef.Ability
+            local abDef = abId and (AbilitiesModule[abId] or AbilitiesModule[tonumber(abId)] or AbilitiesModule[tostring(abId)])
+            if type(abDef) == "table" then
+                local spd = math.max(1, tonumber(Hub.Display.Speed) or 1)
+                local cd = math.max(0.5, (tonumber(abDef.Cooldown) or 10) / spd)
+                local readyAt = os.clock() + cd
+                if abDef.GlobalCooldown then
+                    Hub.GlobalAbilityCooldowns[tostring(abId)] = readyAt
+                else
+                    Hub.AbilityCooldowns[uid] = Hub.AbilityCooldowns[uid] or {}
+                    Hub.AbilityCooldowns[uid][idxNum] = readyAt
+                end
+            end
+        end))
+    end
+end
+
+-- Dynamic Future-Proof Auto Abilities (reads Index.Units & Index.Abilities live)
+local function getUnitAbilityList(unitId)
+    if not UnitsModule or not AbilitiesModule then return nil end
+    local uDef = UnitsModule[unitId]
+    if type(uDef) ~= "table" or uDef.Ability == nil then return nil end
+
+    local rawAb = uDef.Ability
+    local rawLv = uDef.AbilityLevel
+    local out = {}
+
+    if type(rawAb) == "table" then
+        for idx, abId in pairs(rawAb) do
+            local idxNum = tonumber(idx)
+            if idxNum and abId ~= nil then
+                local abDef = AbilitiesModule[abId] or AbilitiesModule[tonumber(abId)] or AbilitiesModule[tostring(abId)]
+                if type(abDef) == "table" then
+                    local minLv = 1
+                    if type(rawLv) == "table" then
+                        minLv = tonumber(rawLv[idxNum] or rawLv[idx] or rawLv[1]) or 1
+                    elseif tonumber(rawLv) then
+                        minLv = tonumber(rawLv)
+                    end
+                    table.insert(out, {
+                        index = idxNum,
+                        id = tostring(abId),
+                        name = tostring(abDef.Name or ("Ability " .. tostring(idxNum))),
+                        cooldown = tonumber(abDef.Cooldown) or 10,
+                        minLevel = minLv,
+                        globalCooldown = (abDef.GlobalCooldown == true),
+                        positional = (abDef.Positional == true),
+                    })
+                end
+            end
+        end
+        table.sort(out, function(a, b) return a.index < b.index end)
+    else
+        local abDef = AbilitiesModule[rawAb] or AbilitiesModule[tonumber(rawAb)] or AbilitiesModule[tostring(rawAb)]
+        if type(abDef) == "table" then
+            local minLv = (type(rawLv) == "table" and tonumber(rawLv[1])) or tonumber(rawLv) or 1
+            table.insert(out, {
+                index = 1,
+                id = tostring(rawAb),
+                name = tostring(abDef.Name or "Ability 1"),
+                cooldown = tonumber(abDef.Cooldown) or 10,
+                minLevel = minLv,
+                globalCooldown = (abDef.GlobalCooldown == true),
+                positional = (abDef.Positional == true),
+            })
+        end
+    end
+
+    return (#out > 0) and out or nil
+end
+
+local function syncExistingUnitsForAbilities()
+    if not UnitRendering or type(UnitRendering.CreatedUnits) ~= "table" then return end
+    for uid, u in pairs(UnitRendering.CreatedUnits) do
+        if type(u) == "table" and isMyUnit(u) then
+            local uId = tostring(u.Name or u.NameID or u.ID or "")
+            if uId ~= "" then
+                local existing = Hub.UIDToInfo[uid]
+                local lvl = tonumber(u.Level) or (existing and existing.level) or 1
+                if not existing then
+                    local pos = (typeof(u.CFrame) == "CFrame" and u.CFrame.Position) or Vector3.zero
+                    Hub.UIDToInfo[uid] = { id = uId, level = lvl, slot = tonumber(u.Slot) or 1, pos = pos, rot = tonumber(u.Rotation) or 0 }
+                else
+                    existing.id = uId
+                    existing.level = lvl
+                end
+            end
+        end
+    end
+    for uid in pairs(Hub.UIDToInfo) do
+        if UnitRendering.CreatedUnits[uid] == nil then
+            Hub.UIDToInfo[uid] = nil
+            Hub.AbilityCooldowns[uid] = nil
+        end
+    end
+end
+
+local function tickAutoAbilities()
+    syncExistingUnitsForAbilities()
+
+    local abUnits = 0
+    for _, info in pairs(Hub.UIDToInfo) do
+        if getUnitAbilityList(info.id) then
+            abUnits = abUnits + 1
+        end
+    end
+    Hub.Display.AbilityUnitCount = abUnits
+    Hub.Display.AbilitiesUsed = Hub.AbilitiesUsed
+
+    if not Config.AutoAbilities or Hub.AbilityBusy or not UseAbilityRF or Hub.Display.GameOver or Hub.Display.Wave < 1 then
+        return
+    end
+
+    local now = os.clock()
+    local spd = math.max(1, tonumber(Hub.Display.Speed) or 1)
+
+    for uid, info in pairs(Hub.UIDToInfo) do
+        if not isAlive() or not Config.AutoAbilities or Hub.Display.GameOver then break end
+        local abList = getUnitAbilityList(info.id)
+        if abList then
+            local curLv = tonumber(info.level) or 1
+            for _, ab in ipairs(abList) do
+                if curLv >= ab.minLevel and not (Config.SkipPositionalAbilities and ab.positional) then
+                    local readyAt
+                    if ab.globalCooldown then
+                        readyAt = Hub.GlobalAbilityCooldowns[ab.id] or 0
+                    else
+                        local unitCds = Hub.AbilityCooldowns[uid]
+                        readyAt = (unitCds and unitCds[ab.index]) or 0
+                    end
+
+                    if now >= readyAt then
+                        Hub.AbilityBusy = true
+                        local ok, res = pcall(UseAbilityRF.InvokeServer, UseAbilityRF, uid, ab.index)
+                        Hub.AbilityBusy = false
+
+                        local cdSec = math.max(0.5, ab.cooldown / spd)
+                        local nextTime = (ok and res ~= false) and (os.clock() + cdSec) or (os.clock() + 1.5)
+                        if ab.globalCooldown then
+                            Hub.GlobalAbilityCooldowns[ab.id] = nextTime
+                        else
+                            Hub.AbilityCooldowns[uid] = Hub.AbilityCooldowns[uid] or {}
+                            Hub.AbilityCooldowns[uid][ab.index] = nextTime
+                        end
+
+                        if ok and res ~= false then
+                            Hub.AbilitiesUsed = Hub.AbilitiesUsed + 1
+                            Hub.Display.AbilitiesUsed = Hub.AbilitiesUsed
+                            addLog(string.format("Ability: %s (%s Lv%d, %.0fs cd)", ab.name, info.id, curLv, cdSec))
+                        end
+                    end
+                end
+            end
+        end
     end
 end
 
@@ -1230,46 +1460,83 @@ local function fireGuiBtn(btn)
     return fired
 end
 
-local function clickReplayOrLeave()
-    if not Config.AutoReplay or Config.EndAction == "None" then return false end
-    if Config.EndAction == "Leave" then
+local function getDockButtonText(btn)
+    if btn:IsA("TextButton") and btn.Text ~= "" then
+        return btn.Text
+    end
+    for _, d in ipairs(btn:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text ~= "" and not d.Name:lower():find("calculating") then
+            return d.Text
+        end
+    end
+    return ""
+end
+
+local function isVisibleInDock(inst, stopAt)
+    local cur = inst
+    while cur and cur ~= stopAt do
+        if cur:IsA("GuiObject") and not cur.Visible then
+            return false
+        end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function findGameOverDockButton(actionName)
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local gom = pg and pg:FindFirstChild("GameOverMenu")
+    if not gom then return nil end
+    local dock = gom:FindFirstChild("PlayDock", true)
+    if not dock then return nil end
+
+    for _, d in ipairs(dock:GetDescendants()) do
+        if d:IsA("GuiButton") and isVisibleInDock(d, dock) then
+            local low = getDockButtonText(d):lower()
+            if actionName == "Next" and low:find("next") then
+                return d
+            elseif actionName == "Replay" and (low:find("replay") or low:find("play again") or low:find("restart")) then
+                return d
+            elseif actionName == "Leave" and low:find("leave") then
+                return d
+            end
+        end
+    end
+    return nil
+end
+
+local function clickGameOverAction(actionName, manual)
+    if actionName == "Next" then
+        local btn = findGameOverDockButton("Next")
+        if btn and fireGuiBtn(btn) then
+            addLog(manual and "Clicked Next." or "Match ended — clicked Next.")
+            return true
+        end
+        if manual then
+            addLog("No Next button available — doing nothing.")
+        end
+        return false
+    end
+
+    if actionName == "Leave" then
         if ReturnLobbyRE then
             pcall(ReturnLobbyRE.FireServer, ReturnLobbyRE)
-            addLog("Match ended — returning to Lobby.")
+            addLog(manual and "Returning to Lobby..." or "Match ended — returning to Lobby.")
             return true
         end
     end
 
-    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    local gom = pg and pg:FindFirstChild("GameOverMenu")
-    if not gom then return false end
-    local dock = gom:FindFirstChild("PlayDock", true)
-    if not dock then return false end
-
-    for _, d in ipairs(dock:GetDescendants()) do
-        if d:IsA("GuiButton") then
-            local txt = ""
-            if d:IsA("TextButton") and d.Text ~= "" then
-                txt = d.Text
-            else
-                local lbl = d:FindFirstChildOfClass("TextLabel")
-                if lbl then txt = lbl.Text end
-            end
-            local low = txt:lower()
-            if Config.EndAction == "Replay" and (low:find("replay") or low:find("play again") or low:find("restart")) then
-                if fireGuiBtn(d) then
-                    addLog("Match ended — clicked Replay.")
-                    return true
-                end
-            elseif Config.EndAction == "Leave" and low:find("leave") then
-                if fireGuiBtn(d) then
-                    addLog("Match ended — clicked Leave.")
-                    return true
-                end
-            end
-        end
+    local btn = findGameOverDockButton(actionName)
+    if btn and fireGuiBtn(btn) then
+        addLog((manual and "Clicked " or "Match ended — clicked ") .. actionName .. ".")
+        return true
     end
     return false
+end
+
+local function clickReplayOrLeave()
+    if not Config.AutoReplay or Config.EndAction == "None" then return false end
+    return clickGameOverAction(Config.EndAction, false)
 end
 
 local function applySpeedAndSkip()
@@ -2109,20 +2376,45 @@ end, function(v)
     Config.EndDelaySec = v; saveConfig()
 end)
 
+local EndBtnRow = Instance.new("Frame")
+EndBtnRow.Size = UDim2.new(1, 0, 0, 30)
+EndBtnRow.BackgroundTransparency = 1
+EndBtnRow.Parent = EndCard
+local EndBtnLay = Instance.new("UIListLayout")
+EndBtnLay.FillDirection = Enum.FillDirection.Horizontal
+EndBtnLay.Padding = UDim.new(0, 6)
+EndBtnLay.Parent = EndBtnRow
+
+local NextStageBtn = Instance.new("TextButton")
+NextStageBtn.Size = UDim2.new(0.5, -3, 1, 0)
+NextStageBtn.BackgroundColor3 = Color3.fromRGB(28, 52, 82)
+NextStageBtn.Font = Enum.Font.GothamBold
+NextStageBtn.TextSize = 11
+NextStageBtn.TextColor3 = Color3.fromRGB(186, 220, 255)
+NextStageBtn.Text = "Next"
+NextStageBtn.Parent = EndBtnRow
+addCorner(NextStageBtn, 6)
+addStroke(NextStageBtn, Color3.fromRGB(58, 108, 168), 1)
+trackConn(NextStageBtn.MouseButton1Click:Connect(function()
+    spawnTracked(function()
+        clickGameOverAction("Next", true)
+    end)
+end))
+
 local GoLobbyBtn = Instance.new("TextButton")
-GoLobbyBtn.Size = UDim2.new(1, 0, 0, 30)
+GoLobbyBtn.Size = UDim2.new(0.5, -3, 1, 0)
 GoLobbyBtn.BackgroundColor3 = Color3.fromRGB(58, 28, 34)
 GoLobbyBtn.Font = Enum.Font.GothamBold
 GoLobbyBtn.TextSize = 11
 GoLobbyBtn.TextColor3 = Color3.fromRGB(252, 185, 185)
 GoLobbyBtn.Text = "Go Lobby"
-GoLobbyBtn.Parent = EndCard
+GoLobbyBtn.Parent = EndBtnRow
 addCorner(GoLobbyBtn, 6)
 addStroke(GoLobbyBtn, Color3.fromRGB(130, 52, 58), 1)
 trackConn(GoLobbyBtn.MouseButton1Click:Connect(function()
     spawnTracked(function()
         stopPlayback("Going to Lobby")
-        armTeleportReloadIfEnabled(true)
+        armTeleportReloadIfEnabled(false)
         resolveDeps(0)
         addLog("Returning to Lobby...")
         if ReturnLobbyRE then
@@ -2142,6 +2434,26 @@ end)
 addCheckRow(SpeedCard, "Auto Skip Waves", Config.AutoSkipWaves, function(s)
     Config.AutoSkipWaves = s; saveConfig()
 end, C.Accent)
+
+local AbilityCard = createCard(MatchPage, "Auto Abilities (All Units)")
+addCheckRow(AbilityCard, "Auto Abilities", Config.AutoAbilities, function(s)
+    Config.AutoAbilities = s
+    saveConfig()
+    addLog("Auto Abilities -> " .. (s and "ON" or "OFF"))
+end, C.Green)
+addCheckRow(AbilityCard, "Skip Positional (Teleport)", Config.SkipPositionalAbilities, function(s)
+    Config.SkipPositionalAbilities = s
+    saveConfig()
+end, C.Accent)
+local AbilityStatusLbl = Instance.new("TextLabel")
+AbilityStatusLbl.Size = UDim2.new(1, 0, 0, 16)
+AbilityStatusLbl.BackgroundTransparency = 1
+AbilityStatusLbl.Font = Enum.Font.Gotham
+AbilityStatusLbl.TextSize = 10
+AbilityStatusLbl.TextColor3 = C.Sub
+AbilityStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+AbilityStatusLbl.Text = "  Units w/ abilities: 0  |  Used: 0"
+AbilityStatusLbl.Parent = AbilityCard
 
 -- TAB 3: CONFIGS & LOGS
 local ConfigsPage = UI.Pages.Configs
@@ -2404,6 +2716,9 @@ function UI.RefreshAll()
     RecStroke.Color = Hub.Recording and C.Amber or C.Stroke
     LogBox.Text = table.concat(Hub.Logs, "\n")
     if #Hub.Logs > 0 then FooterLbl.Text = Hub.Logs[#Hub.Logs] end
+    if AbilityStatusLbl then
+        AbilityStatusLbl.Text = string.format("  Units w/ abilities: %d  |  Used: %d", d.AbilityUnitCount or 0, d.AbilitiesUsed or 0)
+    end
 end
 
 switchTab("Macro")
@@ -2443,6 +2758,7 @@ function Hub:Unload(opts)
     self.Recording = false
     self.Playing = false
     self.PlayToken = self.PlayToken + 1
+    ENV.__SKIBTD_IG_NAMECALL_CB = nil
     pcall(applyFpsCap, 60)
     pcall(setIdledDisabled, false)
     for _, c in ipairs(self.Connections) do pcall(function() c:Disconnect() end) end
@@ -2511,7 +2827,7 @@ spawnTracked(function()
                 if Config.AutoReplay and Config.EndAction ~= "None" then
                     if (os.clock() - gameOverSeenAt) >= Config.EndDelaySec and (os.clock() - Hub.LastReplayClickAt) >= 4.0 then
                         Hub.LastReplayClickAt = os.clock()
-                        armTeleportReloadIfEnabled(true)
+                        armTeleportReloadIfEnabled(false)
                         clickReplayOrLeave()
                     end
                 end
@@ -2521,6 +2837,11 @@ spawnTracked(function()
                     wasActive = false
                     Hub.MatchStartTime = nil
                     Hub.AutoPlayAttemptedRound = false
+                    table.clear(Hub.AbilityCooldowns)
+                    table.clear(Hub.GlobalAbilityCooldowns)
+                    table.clear(Hub.RecentSoldEvents)
+                    Hub.AbilitiesUsed = 0
+                    Hub.Display.AbilitiesUsed = 0
                     addLog("Round reset — ready.")
                 end
             end
@@ -2540,6 +2861,10 @@ spawnTracked(function()
             if activeNow and (os.clock() - lastSpeed) >= 1.5 then
                 lastSpeed = os.clock()
                 applySpeedAndSkip()
+            end
+
+            if activeNow then
+                pcall(tickAutoAbilities)
             end
 
             prevWave = d.Wave
