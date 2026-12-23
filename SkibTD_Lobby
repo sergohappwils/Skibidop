@@ -1,0 +1,2081 @@
+--[[
+    Skibidi Tower Defense — Lobby Crate Auto-Summon Hub
+    Universe: 5329077236 (GameLive) | Lobby PlaceId: 15444929588
+    Verified APIs (PID 8184):
+      - ReplicatedStorage.Index.Crates (dynamic crate list, prices, currencies, OnSale)
+      - ReplicatedStorage.Source.Replica (live Replica.Data currencies & updates)
+      - ReplicatedStorage.Packages.Knit -> CrateService:OpenCrate(crateKey, amount)
+        RemoteFunction: ...sleitnick_knit@1.6.0.knit.Services.CrateService.RF.OpenCrate
+        RemoteEvent   : ...sleitnick_knit@1.6.0.knit.Services.CrateService.RE.CrateOpened
+      - Open counts (SharedUI.Windows.Crates): 1, 3, 9
+]]
+
+local ENV = (getgenv and getgenv()) or _G
+
+if not game:IsLoaded() then
+    pcall(function()
+        game.Loaded:Wait()
+    end)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local VirtualUser = game:GetService("VirtualUser")
+local StarterGui = game:GetService("StarterGui")
+
+local waitStart = os.clock()
+while not Players.LocalPlayer and (os.clock() - waitStart) < 20 do
+    task.wait(0.1)
+end
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    return
+end
+
+local ACCOUNT_ID = tostring(LocalPlayer.UserId)
+local ACCOUNT_NAME = tostring(LocalPlayer.Name)
+
+local LOBBY_PLACES = {
+    [15444929588] = true,
+    [16349302592] = true,
+    [17516510263] = true,
+}
+
+-- Paths (per-account isolation)
+local HUB_DIR = "SkibTD_Hub"
+local ACCOUNTS_DIR = HUB_DIR .. "/accounts"
+local CACHE_DIR = HUB_DIR .. "/cache"
+local LOADER_SETTINGS_FILE = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json"
+local LOADER_SETTINGS_BAK = ACCOUNTS_DIR .. "/loader_" .. ACCOUNT_ID .. ".json.bak"
+local LOBBY_SETTINGS_FILE = ACCOUNTS_DIR .. "/lobby_" .. ACCOUNT_ID .. ".json"
+local LOBBY_SETTINGS_BAK = ACCOUNTS_DIR .. "/lobby_" .. ACCOUNT_ID .. ".json.bak"
+local GUI_NAME = "SkibTD_Lobby_Hub"
+local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/YOUR_USERNAME/YOUR_REPO/refs/heads/main/"
+
+local function ensureDir(path)
+    if not isfolder or not makefolder then
+        return false
+    end
+    local okE, ex = pcall(isfolder, path)
+    if okE and ex then
+        return true
+    end
+    return pcall(makefolder, path)
+end
+
+local function safeReadFile(path)
+    if not isfile or not readfile then
+        return nil
+    end
+    local okE, ex = pcall(isfile, path)
+    if not okE or not ex then
+        return nil
+    end
+    local okR, data = pcall(readfile, path)
+    if okR and type(data) == "string" and #data > 0 then
+        return data
+    end
+    return nil
+end
+
+local function atomicWriteFile(path, content)
+    if not writefile then
+        return false
+    end
+    ensureDir(HUB_DIR)
+    ensureDir(ACCOUNTS_DIR)
+    ensureDir(CACHE_DIR)
+    local tmp = path .. "." .. ACCOUNT_ID .. ".tmp"
+    local okTmp = pcall(writefile, tmp, content)
+    if okTmp and isfile and readfile then
+        local okE, ex = pcall(isfile, tmp)
+        if okE and ex then
+            local okR, ver = pcall(readfile, tmp)
+            if okR and ver == content then
+                local okW = pcall(writefile, path, content)
+                if delfile then
+                    pcall(delfile, tmp)
+                end
+                return okW
+            end
+        end
+    end
+    return pcall(writefile, path, content)
+end
+
+local function readJsonWithBackup(primary, backup)
+    for _, p in ipairs({ primary, backup }) do
+        local raw = safeReadFile(p)
+        if raw then
+            local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+            if ok and type(decoded) == "table" then
+                return decoded
+            end
+        end
+    end
+    return nil
+end
+
+local function writeJsonWithBackup(primary, backup, tbl)
+    local ok, encoded = pcall(HttpService.JSONEncode, HttpService, tbl)
+    if not ok or type(encoded) ~= "string" then
+        return false
+    end
+    atomicWriteFile(primary, encoded)
+    atomicWriteFile(backup, encoded)
+    return true
+end
+
+local function readLoaderSettings()
+    local d = readJsonWithBackup(LOADER_SETTINGS_FILE, LOADER_SETTINGS_BAK) or {}
+    local rawDelay = tonumber(d.loadDelaySec)
+    local savedRepo = (type(d.repoBase) == "string" and d.repoBase ~= "" and not d.repoBase:find("YOUR_USERNAME", 1, true)) and d.repoBase or nil
+    local envRepo = (type(ENV.SKIBTD_REPO_BASE) == "string" and ENV.SKIBTD_REPO_BASE ~= "" and not ENV.SKIBTD_REPO_BASE:find("YOUR_USERNAME", 1, true)) and ENV.SKIBTD_REPO_BASE or nil
+    return {
+        autoExecute = (d.autoExecute ~= false),
+        userUnloaded = (d.userUnloaded == true),
+        loadDelaySec = math.clamp(math.floor((rawDelay or 4) + 0.5), 1, 45),
+        repoBase = envRepo or savedRepo or DEFAULT_REPO_BASE,
+    }
+end
+
+local function saveLoaderSettings(cfg)
+    local payload = {
+        autoExecute = (cfg.autoExecute == true),
+        userUnloaded = (cfg.userUnloaded == true),
+        loadDelaySec = math.clamp(math.floor((tonumber(cfg.loadDelaySec) or 4) + 0.5), 1, 45),
+        repoBase = tostring(cfg.repoBase or DEFAULT_REPO_BASE),
+    }
+    ENV.__SKIBTD_AUTO_EXECUTE = payload.autoExecute
+    ENV.__SKIBTD_USER_UNLOADED = payload.userUnloaded
+    writeJsonWithBackup(LOADER_SETTINGS_FILE, LOADER_SETTINGS_BAK, payload)
+end
+
+local function getQueueTeleportFn()
+    return queue_on_teleport
+        or (syn and syn.queue_on_teleport)
+        or (fluxus and fluxus.queue_on_teleport)
+        or queueonteleport
+end
+
+local function armTeleportReloadIfEnabled(forceQueue)
+    local loaderCfg = readLoaderSettings()
+    if loaderCfg.autoExecute ~= true or loaderCfg.userUnloaded == true then
+        return false
+    end
+    local qFn = getQueueTeleportFn()
+    if type(qFn) ~= "function" then
+        return false
+    end
+    if not forceQueue and ENV.__SKIBTD_LOADER_ARMED_DM == game then
+        return true
+    end
+    ENV.__SKIBTD_LOADER_ARMED_DM = game
+
+    local escapedRepo = tostring(loaderCfg.repoBase or DEFAULT_REPO_BASE):gsub("\\", "\\\\"):gsub('"', '\\"')
+    local payload = table.concat({
+        'task.spawn(function()',
+        '    if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end',
+        '    local Players = game:GetService("Players")',
+        '    local HttpService = game:GetService("HttpService")',
+        '    local StarterGui = game:GetService("StarterGui")',
+        '    local t0 = os.clock()',
+        '    while not Players.LocalPlayer and (os.clock() - t0) < 25 do task.wait(0.15) end',
+        '    local lp = Players.LocalPlayer',
+        '    if not lp then return end',
+        '    local pg = lp:FindFirstChildOfClass("PlayerGui")',
+        '    if not pg then pcall(function() pg = lp:WaitForChild("PlayerGui", 15) end) end',
+        '    task.wait(1.2)',
+        '    local uid = tostring(lp.UserId)',
+        '    local genv = (getgenv and getgenv()) or _G',
+        '    local function readCfg(p)',
+        '        if not isfile or not readfile then return nil end',
+        '        local okE, ex = pcall(isfile, p)',
+        '        if not okE or not ex then return nil end',
+        '        local okR, raw = pcall(readfile, p)',
+        '        if not okR or type(raw) ~= "string" then return nil end',
+        '        local okJ, dec = pcall(HttpService.JSONDecode, HttpService, raw)',
+        '        return (okJ and type(dec) == "table") and dec or nil',
+        '    end',
+        '    local cfg = readCfg("SkibTD_Hub/accounts/loader_" .. uid .. ".json") or readCfg("SkibTD_Hub/accounts/loader_" .. uid .. ".json.bak")',
+        '    if cfg and (cfg.autoExecute == false or cfg.userUnloaded == true) then return end',
+        '    if genv.__SKIBTD_LOADER_CLAIMED_DM == game then return end',
+        '    genv.__SKIBTD_LOADER_CLAIMED_DM = game',
+        '    local repo = (type(genv.SKIBTD_REPO_BASE) == "string" and genv.SKIBTD_REPO_BASE) or (cfg and type(cfg.repoBase) == "string" and cfg.repoBase) or "' .. escapedRepo .. '"',
+        '    local compiledFn',
+        '    if repo:match("^https?://") and not repo:find("YOUR_USERNAME", 1, true) then',
+        '        for attempt, dSec in ipairs({ 0, 1.0, 2.0, 3.0 }) do',
+        '            if dSec > 0 then task.wait(dSec) end',
+        '            for _, rName in ipairs({ "SkibTD_Loader", "SkibTD_Loader.txt", "SkibTD_Lobby", "SkibTD_Lobby.txt" }) do',
+        '                local okH, body = pcall(function() return game:HttpGet(repo .. rName .. "?t=" .. tostring(os.time()) .. "_" .. tostring(attempt), true) end)',
+        '                if okH and type(body) == "string" and #body > 500 and not body:match("^%s*<") then',
+        '                    local fn = loadstring(body, "=SkibTD_TP")',
+        '                    if fn then compiledFn = fn break end',
+        '                end',
+        '            end',
+        '            if compiledFn then break end',
+        '        end',
+        '    end',
+        '    if not compiledFn and isfile and readfile then',
+        '        for _, p in ipairs({ "DecompilerHub/skibtdscripts/SkibTD_Loader.txt", "skibtdscripts/SkibTD_Loader.txt", "SkibTD_Loader.txt", "SkibTD_Hub/cache/SkibTD_Loader.txt", "DecompilerHub/skibtdscripts/SkibTD_Lobby.txt", "SkibTD_Lobby.txt" }) do',
+        '            local okE, ex = pcall(isfile, p)',
+        '            if okE and ex then',
+        '                local okR, raw = pcall(readfile, p)',
+        '                if okR and type(raw) == "string" and #raw > 500 then',
+        '                    local fn = loadstring(raw, "=SkibTD_Local")',
+        '                    if fn then compiledFn = fn break end',
+        '                end',
+        '            end',
+        '        end',
+        '    end',
+        '    if compiledFn then',
+        '        local okRun, runErr = pcall(compiledFn)',
+        '        if not okRun then',
+        '            genv.__SKIBTD_LOADER_CLAIMED_DM = nil',
+        '            pcall(function() StarterGui:SetCore("SendNotification", { Title = "Skibidi TD", Text = "Load error: " .. tostring(runErr), Duration = 5 }) end)',
+        '        end',
+        '    else',
+        '        genv.__SKIBTD_LOADER_CLAIMED_DM = nil',
+        '    end',
+        'end)',
+    }, "\n")
+    pcall(qFn, payload)
+    return true
+end
+
+if not LOBBY_PLACES[game.PlaceId] then
+    local cfg = readLoaderSettings()
+    if cfg.autoExecute and not cfg.userUnloaded then
+        armTeleportReloadIfEnabled()
+    end
+    return
+end
+
+-- Singleton teardown on re-execute
+local HAD_PREV_HUB = (ENV.SkibTD_Lobby ~= nil)
+if ENV.SkibTD_Lobby and type(ENV.SkibTD_Lobby.Unload) == "function" then
+    pcall(ENV.SkibTD_Lobby.Unload, ENV.SkibTD_Lobby, { fromReload = true })
+end
+
+ENV.__SKIBTD_LOBBY_SEQ = (ENV.__SKIBTD_LOBBY_SEQ or 0) + 1
+local MY_SEQ = ENV.__SKIBTD_LOBBY_SEQ
+
+local initialLoaderCfg = readLoaderSettings()
+if initialLoaderCfg.userUnloaded then
+    initialLoaderCfg.userUnloaded = false
+    saveLoaderSettings(initialLoaderCfg)
+end
+if initialLoaderCfg.autoExecute then
+    armTeleportReloadIfEnabled()
+end
+
+if ENV.__SKIBTD_LOBBY_WAITED_DM ~= game and not HAD_PREV_HUB then
+    pcall(function()
+        if not LocalPlayer:FindFirstChildOfClass("PlayerGui") then
+            LocalPlayer:WaitForChild("PlayerGui", 12)
+        end
+    end)
+    if ENV.__SKIBTD_LOADER_CLAIMED_DM == game then
+        task.wait(math.clamp(tonumber(initialLoaderCfg.loadDelaySec) or 4, 1, 45))
+    end
+    ENV.__SKIBTD_LOBBY_WAITED_DM = game
+end
+
+-- Safe Module & Remote Resolution
+local function safeRequire(inst)
+    if not inst then
+        return nil
+    end
+    local ok, mod = pcall(require, inst)
+    return ok and mod or nil
+end
+
+local CratesModule, UnitsModule, CurrenciesModule, ReplicaModule, KnitModule
+local CrateService, OpenCrateRF, CrateOpenedRE
+
+local function resolveDeps(maxWaitSec)
+    local deadline = os.clock() + (tonumber(maxWaitSec) or 0)
+    while true do
+        local idx = ReplicatedStorage:FindFirstChild("Index")
+        local src = ReplicatedStorage:FindFirstChild("Source")
+        local pkgs = ReplicatedStorage:FindFirstChild("Packages")
+
+        if not CratesModule and idx then
+            CratesModule = safeRequire(idx:FindFirstChild("Crates"))
+        end
+        if not UnitsModule and idx then
+            UnitsModule = safeRequire(idx:FindFirstChild("Units"))
+        end
+        if not CurrenciesModule and idx then
+            CurrenciesModule = safeRequire(idx:FindFirstChild("Currencies"))
+        end
+        if not ReplicaModule and src then
+            ReplicaModule = safeRequire(src:FindFirstChild("Replica"))
+        end
+        if not KnitModule and pkgs then
+            KnitModule = safeRequire(pkgs:FindFirstChild("Knit"))
+        end
+        if not CrateService and KnitModule and type(KnitModule.GetService) == "function" then
+            local okS, svc = pcall(KnitModule.GetService, "CrateService")
+            if okS and svc then
+                CrateService = svc
+            end
+        end
+        if (not OpenCrateRF or not CrateOpenedRE) and pkgs and pkgs:FindFirstChild("_Index") then
+            for _, d in ipairs(pkgs._Index:GetDescendants()) do
+                if d.Name == "CrateService" and d:IsA("Folder") then
+                    local rf = d:FindFirstChild("RF")
+                    local re = d:FindFirstChild("RE")
+                    if rf then OpenCrateRF = OpenCrateRF or rf:FindFirstChild("OpenCrate") end
+                    if re then CrateOpenedRE = CrateOpenedRE or re:FindFirstChild("CrateOpened") end
+                    break
+                end
+            end
+        end
+
+        if (CratesModule and (OpenCrateRF or CrateService)) or os.clock() >= deadline then
+            break
+        end
+        task.wait(0.15)
+    end
+end
+
+resolveDeps(8)
+
+local OPEN_AMOUNTS = { 1, 3, 9 }
+
+local Hub = {
+    Alive = true,
+    Minimized = false,
+    ActiveTab = "Summon",
+    Summoning = false,
+    LastSummonAt = 0,
+    LastFpsReapplyAt = 0,
+    SessionPulls = 0,
+    SessionSpent = 0,
+    LastWarnLow = 0,
+    LastWarnEmpty = 0,
+    LastWarnErr = 0,
+    UIDirty = true,
+    CratesDirty = true,
+    CrateCatalog = {},
+    CrateByKey = {},
+    CurrencyCache = {},
+    CachedReplicaData = nil,
+    Connections = {},
+    Threads = {},
+    DestroyTargets = {},
+    Logs = {},
+    UIControls = {},
+}
+ENV.SkibTD_Lobby = Hub
+
+local function isAlive()
+    return Hub.Alive and ENV.__SKIBTD_LOBBY_SEQ == MY_SEQ
+end
+
+local function trackConn(conn)
+    if conn then
+        table.insert(Hub.Connections, conn)
+    end
+    return conn
+end
+
+local function spawnTracked(fn)
+    local co = task.spawn(fn)
+    table.insert(Hub.Threads, co)
+    return co
+end
+
+local AFK_MODES = {
+    "Combo (All Safe)",
+    "Disable Idled",
+    "Silent Key (F13)",
+}
+
+-- Per-account config
+local Config = {
+    SelectedCrate = "Rookie",
+    OpenAmount = 1,
+    AutoSummon = false,
+    FallbackLower = false,
+    SummonDelay = 1.5,
+    ShowOffSale = false,
+    AutoDismissPopup = true,
+    FPSCap = 60,
+    AntiAFK = true,
+    AntiAFKMode = "Combo (All Safe)",
+    WindowX = nil,
+    WindowY = nil,
+}
+
+local function loadConfig()
+    local s = readJsonWithBackup(LOBBY_SETTINGS_FILE, LOBBY_SETTINGS_BAK)
+    if not s then
+        return
+    end
+    if type(s.SelectedCrate) == "string" and s.SelectedCrate ~= "" then
+        Config.SelectedCrate = s.SelectedCrate
+    end
+    if type(s.OpenAmount) == "number" and table.find(OPEN_AMOUNTS, s.OpenAmount) then
+        Config.OpenAmount = s.OpenAmount
+    end
+    for _, k in ipairs({ "AutoSummon", "FallbackLower", "ShowOffSale", "AutoDismissPopup", "AntiAFK" }) do
+        if type(s[k]) == "boolean" then
+            Config[k] = s[k]
+        end
+    end
+    if type(s.SummonDelay) == "number" then
+        Config.SummonDelay = math.clamp(math.floor(s.SummonDelay * 100 + 0.5) / 100, 0.5, 10.0)
+    end
+    if type(s.FPSCap) == "number" then
+        Config.FPSCap = math.clamp(math.floor(s.FPSCap + 0.5), 1, 60)
+    end
+    if type(s.AntiAFKMode) == "string" and table.find(AFK_MODES, s.AntiAFKMode) then
+        Config.AntiAFKMode = s.AntiAFKMode
+    end
+    if type(s.WindowX) == "number" and type(s.WindowY) == "number" then
+        Config.WindowX = s.WindowX
+        Config.WindowY = s.WindowY
+    end
+end
+
+local function saveConfig()
+    writeJsonWithBackup(LOBBY_SETTINGS_FILE, LOBBY_SETTINGS_BAK, Config)
+end
+
+local function applyFpsCap(fps)
+    local v = math.clamp(math.floor((tonumber(fps) or 60) + 0.5), 1, 60)
+    Config.FPSCap = v
+    local fn = setfpscap or set_fps_cap
+    if type(fn) == "function" then
+        pcall(fn, v)
+    end
+    return v
+end
+
+-- Zero-Screen-Change Anti-AFK (never moves camera or cursor)
+local disabledIdledConns = {}
+local VirtualInputManager = nil
+pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
+
+local function setIdledDisabled(shouldDisable)
+    if type(getconnections) ~= "function" then return end
+    if shouldDisable then
+        local ok, conns = pcall(getconnections, LocalPlayer.Idled)
+        if ok and type(conns) == "table" then
+            for _, c in ipairs(conns) do
+                if c and c.Function ~= nil and not table.find(disabledIdledConns, c) then
+                    local okD = pcall(function() c:Disable() end)
+                    if okD then table.insert(disabledIdledConns, c) end
+                end
+            end
+        end
+    else
+        for i = #disabledIdledConns, 1, -1 do
+            pcall(function() disabledIdledConns[i]:Enable() end)
+            disabledIdledConns[i] = nil
+        end
+    end
+end
+
+local function pulseSilentKey()
+    if VirtualInputManager then
+        local ok = pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F13, false, game)
+            task.wait(0.03)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F13, false, game)
+        end)
+        if ok then return end
+    end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:SetKeyDown("0x7C")
+        task.wait(0.03)
+        VirtualUser:SetKeyUp("0x7C")
+    end)
+end
+
+local function syncAntiAFKState()
+    if not Config.AntiAFK then
+        setIdledDisabled(false)
+        return
+    end
+    if Config.AntiAFKMode == "Disable Idled" or Config.AntiAFKMode == "Combo (All Safe)" then
+        setIdledDisabled(true)
+    else
+        setIdledDisabled(false)
+    end
+end
+
+local function runAntiAFKPulse(fromIdled)
+    if not isAlive() or not Config.AntiAFK then return end
+    local m = Config.AntiAFKMode
+    if m == "Disable Idled" then
+        setIdledDisabled(true)
+        if fromIdled then pcall(function() VirtualUser:CaptureController() end) end
+    elseif m == "Silent Key (F13)" then
+        pulseSilentKey()
+    else
+        setIdledDisabled(true)
+        pulseSilentKey()
+        if fromIdled then pcall(function() VirtualUser:CaptureController() end) end
+    end
+end
+
+loadConfig()
+applyFpsCap(Config.FPSCap)
+
+-- Read crate catalog dynamically from ReplicatedStorage.Index.Crates
+local function rebuildCrateCatalog()
+    table.clear(Hub.CrateCatalog)
+    table.clear(Hub.CrateByKey)
+    if type(CratesModule) == "table" then
+        for k, v in pairs(CratesModule) do
+            if type(v) == "table" then
+                local cur = tostring(v.Currency or "")
+                local price = tonumber(v.Price)
+                local onSale = (v.OnSale == true)
+                local keyStr = tostring(k)
+                if cur ~= "Robux" and price and price > 0 and price < 1e15 then
+                    local entry = {
+                        key = keyStr,
+                        id = tostring(v.CrateId or v.Id or keyStr),
+                        name = tostring(v.Name or keyStr),
+                        currency = cur,
+                        price = math.floor(price),
+                        onSale = onSale,
+                        isRotating = (v.IsRotating == true),
+                        order = tonumber(v.LayoutOrder) or 999,
+                    }
+                    Hub.CrateByKey[entry.key] = entry
+                    if onSale or Config.ShowOffSale then
+                        table.insert(Hub.CrateCatalog, entry)
+                    end
+                end
+            end
+        end
+    end
+    table.sort(Hub.CrateCatalog, function(a, b)
+        if a.onSale ~= b.onSale then
+            return a.onSale
+        end
+        if a.order ~= b.order then
+            return a.order < b.order
+        end
+        return a.name < b.name
+    end)
+
+    if not Hub.CrateByKey[Config.SelectedCrate] and #Hub.CrateCatalog > 0 then
+        Config.SelectedCrate = Hub.CrateCatalog[1].key
+    end
+    Hub.CratesDirty = true
+    Hub.UIDirty = true
+end
+
+rebuildCrateCatalog()
+
+-- Replica currency helpers
+local function getReplicaData()
+    if ReplicaModule and type(ReplicaModule.GetReplica) == "function" then
+        local ok, rep = pcall(function()
+            return ReplicaModule:GetReplica()
+        end)
+        if ok and rep and type(rep.Data) == "table" then
+            Hub.CachedReplicaData = rep.Data
+            return rep.Data
+        end
+    end
+    return Hub.CachedReplicaData
+end
+
+local function getCurrencyAmount(currencyKey, data)
+    data = data or getReplicaData()
+    if data and type(currencyKey) == "string" and currencyKey ~= "" then
+        local val = tonumber(data[currencyKey])
+        if val then
+            return math.floor(val)
+        end
+    end
+    return 0
+end
+
+local function refreshCurrencyCache()
+    local data = getReplicaData()
+    if not data then
+        return
+    end
+    Hub.CurrencyCache.Coins = math.floor(tonumber(data.Coins) or 0)
+    Hub.CurrencyCache.Gems = math.floor(tonumber(data.Gems) or 0)
+    for _, entry in ipairs(Hub.CrateCatalog) do
+        local cKey = entry.currency
+        if cKey and cKey ~= "" then
+            Hub.CurrencyCache[cKey] = math.floor(tonumber(data[cKey]) or 0)
+        end
+    end
+end
+
+local function getCachedCurrency(currencyKey)
+    return math.floor(tonumber(Hub.CurrencyCache[currencyKey]) or 0)
+end
+
+local function formatNum(n)
+    local num = math.floor(tonumber(n) or 0)
+    if num >= 1e9 then
+        return string.format("%.2fB", num / 1e9)
+    elseif num >= 1e6 then
+        return string.format("%.2fM", num / 1e6)
+    elseif num >= 1e4 then
+        return string.format("%.1fK", num / 1e3)
+    end
+    local s = tostring(num)
+    return s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+end
+
+local function getUnitRarity(unitName)
+    if type(UnitsModule) == "table" and type(UnitsModule[unitName]) == "table" then
+        return tostring(UnitsModule[unitName].Rarity or "Unknown")
+    end
+    return "Unknown"
+end
+
+local function addLog(msg)
+    local line = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(msg))
+    table.insert(Hub.Logs, line)
+    while #Hub.Logs > 140 do
+        table.remove(Hub.Logs, 1)
+    end
+    Hub.UIDirty = true
+end
+
+local function copyToClipboard(text)
+    local fn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+    if type(fn) == "function" then
+        return pcall(fn, text)
+    end
+    return false
+end
+
+-- Dismiss crate opening modal overlay when AutoDismissPopup is enabled
+local function dismissCratePopup()
+    if not Config.AutoDismissPopup then
+        return
+    end
+    pcall(function()
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local ws = pg and pg:FindFirstChild("WindowScreen")
+        if not ws then
+            return
+        end
+        for _, ch in ipairs(ws:GetChildren()) do
+            if ch:IsA("GuiObject") and ch.Visible then
+                local nm = ch.Name
+                if nm == "CrateOpenSequence" or nm == "NewCrateOpenSequence" or ch:FindFirstChild("Skip") or ch:FindFirstChild("WonList") then
+                    local skipBtn = ch:FindFirstChild("Skip", true)
+                    if skipBtn and skipBtn:IsA("GuiButton") and type(firesignal) == "function" then
+                        pcall(firesignal, skipBtn.Activated)
+                        pcall(firesignal, skipBtn.MouseButton1Click)
+                    end
+                    ch.Visible = false
+                end
+            end
+        end
+    end)
+end
+
+-- Crate Summon Invocation (keeps retrying while AutoSummon is ON)
+local function performOpenCrate(crateKey, requestedAmount, fromAuto)
+    if Hub.Summoning then
+        return false, "Busy"
+    end
+    resolveDeps(0)
+
+    local entry = Hub.CrateByKey[crateKey]
+    if not entry then
+        return false, "Select a valid crate first"
+    end
+    if not OpenCrateRF and not CrateService then
+        return false, "CrateService remote missing"
+    end
+
+    local amt = tonumber(requestedAmount) or Config.OpenAmount
+    if not table.find(OPEN_AMOUNTS, amt) then
+        amt = 1
+    end
+
+    local bal = getCurrencyAmount(entry.currency)
+    local cost = entry.price * amt
+
+    if bal < cost and fromAuto and Config.FallbackLower then
+        for i = #OPEN_AMOUNTS, 1, -1 do
+            local tryAmt = OPEN_AMOUNTS[i]
+            if tryAmt < amt and bal >= (entry.price * tryAmt) then
+                amt = tryAmt
+                cost = entry.price * amt
+                break
+            end
+        end
+    end
+
+    local nowClk = os.clock()
+    if bal < cost then
+        local msg = string.format("Low %s (%s / %s) — retrying while ON", entry.currency, formatNum(bal), formatNum(cost))
+        if not fromAuto or (nowClk - Hub.LastWarnLow) >= 25 then
+            Hub.LastWarnLow = nowClk
+            addLog(msg)
+        end
+    end
+
+    Hub.Summoning = true
+    Hub.LastSummonAt = nowClk
+    Hub.LastOpenedCrateKey = entry.key
+    Hub.LastOpenedAmt = amt
+    Hub.LastOpenedCost = cost
+    Hub.UIDirty = true
+
+    local ok, err = pcall(function()
+        if OpenCrateRF and OpenCrateRF:IsA("RemoteFunction") then
+            return OpenCrateRF:InvokeServer(entry.key, amt)
+        elseif CrateService and type(CrateService.OpenCrate) == "function" then
+            return CrateService:OpenCrate(entry.key, amt)
+        end
+    end)
+
+    Hub.Summoning = false
+    if not ok then
+        local errMsg = "Open error (retrying): " .. tostring(err)
+        if not fromAuto or (nowClk - Hub.LastWarnErr) >= 15 then
+            Hub.LastWarnErr = nowClk
+            addLog(errMsg)
+        end
+        Hub.UIDirty = true
+        return false, errMsg
+    end
+
+    if Config.AutoDismissPopup then
+        task.delay(0.15, dismissCratePopup)
+    end
+    Hub.UIDirty = true
+    return true
+end
+
+-- Listen to CrateOpened event for accurate pull counting & logs
+if CrateOpenedRE and CrateOpenedRE:IsA("RemoteEvent") then
+    trackConn(CrateOpenedRE.OnClientEvent:Connect(function(wonList, crateName)
+        if not isAlive() then
+            return
+        end
+        local count = (type(wonList) == "table" and #wonList) or 0
+        if count > 0 then
+            Hub.SessionPulls = Hub.SessionPulls + count
+            local entry = Hub.CrateByKey[Hub.LastOpenedCrateKey or Config.SelectedCrate]
+            if entry then
+                Hub.SessionSpent = Hub.SessionSpent + (entry.price * count)
+            end
+            local names = {}
+            for i = 1, math.min(count, 4) do
+                local item = wonList[i]
+                local uName = (type(item) == "table" and (item.Name or item.UnitName or item.Id)) or tostring(item)
+                local rar = getUnitRarity(uName)
+                table.insert(names, rar ~= "Unknown" and (uName .. " [" .. rar .. "]") or uName)
+            end
+            if count > 4 then
+                table.insert(names, "+" .. tostring(count - 4) .. " more")
+            end
+            addLog(string.format("Opened %dx %s: %s", count, tostring(crateName or Config.SelectedCrate), table.concat(names, ", ")))
+        end
+        if Config.AutoDismissPopup then
+            task.delay(0.1, dismissCratePopup)
+            task.delay(0.45, dismissCratePopup)
+        end
+        Hub.UIDirty = true
+    end))
+end
+
+-- ==================== RESPONSIVE DARK UI (PC / Tablet / Mobile) ====================
+local UI = { Pages = {} }
+
+local function initUI()
+local C = {
+    Bg = Color3.fromRGB(13, 14, 19),
+    Surface = Color3.fromRGB(19, 21, 27),
+    Card = Color3.fromRGB(22, 25, 33),
+    Row = Color3.fromRGB(29, 33, 43),
+    Stroke = Color3.fromRGB(45, 51, 66),
+    Text = Color3.fromRGB(236, 239, 246),
+    Sub = Color3.fromRGB(148, 156, 174),
+    Muted = Color3.fromRGB(100, 108, 126),
+    Accent = Color3.fromRGB(88, 148, 245),
+    Green = Color3.fromRGB(44, 188, 128),
+    Red = Color3.fromRGB(226, 84, 84),
+    Amber = Color3.fromRGB(236, 174, 68),
+}
+
+local function addCorner(obj, r)
+    local uc = Instance.new("UICorner")
+    uc.CornerRadius = UDim.new(0, r or 6)
+    uc.Parent = obj
+    return uc
+end
+
+local function addStroke(obj, col, thick, trans)
+    local us = Instance.new("UIStroke")
+    us.Color = col or C.Stroke
+    us.Thickness = thick or 1
+    us.Transparency = trans or 0
+    us.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    us.Parent = obj
+    return us
+end
+
+local function makeDraggable(handle, target, onEnd, onTap)
+    local dragging = false
+    local dragInput = nil
+    local startPos = nil
+    local startTargetPos = nil
+    local maxDistSq = 0
+
+    trackConn(handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragInput = input
+            startPos = input.Position
+            startTargetPos = target.Position
+            maxDistSq = 0
+        end
+    end))
+
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if not dragging then
+            return
+        end
+        if input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = input.Position - startPos
+            local dSq = delta.X * delta.X + delta.Y * delta.Y
+            if dSq > maxDistSq then
+                maxDistSq = dSq
+            end
+            local cam = workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+            local s = (UI.Scale and UI.Scale.Scale) or 1
+            local tw = target.AbsoluteSize.X / s
+            local uw, uh = vp.X / s, vp.Y / s
+            local minX = math.floor(-(tw - 56))
+            local maxX = math.floor(uw - 56)
+            local minY = -12
+            local maxY = math.floor(uh - 36)
+            target.Position = UDim2.fromOffset(
+                math.clamp(startTargetPos.X.Offset + delta.X / s, minX, maxX),
+                math.clamp(startTargetPos.Y.Offset + delta.Y / s, minY, maxY)
+            )
+        end
+    end))
+
+    trackConn(UserInputService.InputEnded:Connect(function(input)
+        if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            dragging = false
+            dragInput = nil
+            if maxDistSq <= 49 then
+                if onTap then onTap() end
+            elseif onEnd then
+                onEnd(target.Position)
+            end
+        end
+    end))
+end
+
+local function attachScreenGui(sg)
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and typeof(hui) == "Instance" then
+            local okP = pcall(function() sg.Parent = hui end)
+            if okP and sg.Parent == hui then return hui end
+        end
+    end
+    local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
+    if okCore and coreGui then
+        local okP = pcall(function() sg.Parent = coreGui end)
+        if okP and sg.Parent == coreGui then return coreGui end
+    end
+    local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
+    if pg then sg.Parent = pg end
+    return pg
+end
+
+-- Remove stale UI
+do
+    local roots = { LocalPlayer:FindFirstChildOfClass("PlayerGui") }
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and typeof(hui) == "Instance" then table.insert(roots, hui) end
+    end
+    pcall(function() table.insert(roots, game:GetService("CoreGui")) end)
+    for _, root in ipairs(roots) do
+        if root then
+            for _, ch in ipairs(root:GetChildren()) do
+                if ch:IsA("ScreenGui") and ch.Name == GUI_NAME then
+                    pcall(function() ch:Destroy() end)
+                end
+            end
+        end
+    end
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = GUI_NAME
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Enabled = true
+ScreenGui.DisplayOrder = 998
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.IgnoreGuiInset = true
+pcall(function() ScreenGui.ScreenInsets = Enum.ScreenInsets.None end)
+attachScreenGui(ScreenGui)
+table.insert(Hub.DestroyTargets, ScreenGui)
+
+local uiScale = Instance.new("UIScale")
+uiScale.Scale = 1
+uiScale.Parent = ScreenGui
+UI.Scale = uiScale
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "Main"
+MainFrame.Size = UDim2.fromOffset(408, 500)
+MainFrame.Position = UDim2.fromOffset(24, 60)
+MainFrame.BackgroundColor3 = C.Bg
+MainFrame.BorderSizePixel = 0
+MainFrame.ClipsDescendants = true
+MainFrame.Parent = ScreenGui
+addCorner(MainFrame, 10)
+addStroke(MainFrame, C.Stroke, 1)
+
+local function applyResponsiveLayout(useSavedPos)
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    if vp.X < 240 or vp.Y < 240 then vp = Vector2.new(1280, 720) end
+
+    local winW, winH = 408, 500
+    local isCompact = (vp.Y < 500 or vp.X < 700)
+    local maxScale = isCompact and 0.88 or 1.05
+    local scale = math.clamp(math.min((vp.X - 24) / winW, (vp.Y - 24) / winH, maxScale), 0.50, 1.05)
+
+    uiScale.Scale = scale
+    MainFrame.Size = UDim2.fromOffset(winW, winH)
+
+    local uw, uh = vp.X / scale, vp.Y / scale
+    local minX = math.floor(-(winW - 56))
+    local maxX = math.floor(uw - 56)
+    local minY = -12
+    local maxY = math.floor(uh - 36)
+
+    if useSavedPos and type(Config.WindowX) == "number" and type(Config.WindowY) == "number"
+        and Config.WindowX >= minX and Config.WindowX <= maxX
+        and Config.WindowY >= minY and Config.WindowY <= maxY
+    then
+        MainFrame.Position = UDim2.fromOffset(math.floor(Config.WindowX), math.floor(Config.WindowY))
+    else
+        local px = math.clamp(MainFrame.Position.X.Offset, minX, maxX)
+        local py = math.clamp(MainFrame.Position.Y.Offset, minY, maxY)
+        if useSavedPos then
+            px = isCompact and 8 or math.max(6, math.floor((uw - winW) * 0.5))
+            py = math.max(isCompact and 8 or 20, math.floor((uh - winH) * 0.5))
+        end
+        MainFrame.Position = UDim2.fromOffset(px, py)
+    end
+end
+
+applyResponsiveLayout(true)
+if workspace.CurrentCamera then
+    trackConn(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+        if isAlive() then applyResponsiveLayout(false) end
+    end))
+end
+
+local MiniPill = Instance.new("TextButton")
+MiniPill.Name = "MiniPill"
+MiniPill.Size = UDim2.fromOffset(230, 34)
+MiniPill.Position = UDim2.fromOffset(14, 70)
+MiniPill.BackgroundColor3 = C.Surface
+MiniPill.Font = Enum.Font.GothamSemibold
+MiniPill.TextSize = 11
+MiniPill.TextColor3 = C.Text
+MiniPill.Text = "Skibidi TD  |  IDLE"
+MiniPill.Visible = false
+MiniPill.AutoButtonColor = false
+MiniPill.Parent = ScreenGui
+addCorner(MiniPill, 17)
+addStroke(MiniPill, C.Accent, 1, 0.35)
+
+-- Header
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 40)
+Header.BackgroundColor3 = C.Surface
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+
+local HeaderLine = Instance.new("Frame")
+HeaderLine.Size = UDim2.new(1, 0, 0, 1)
+HeaderLine.Position = UDim2.new(0, 0, 1, -1)
+HeaderLine.BackgroundColor3 = C.Stroke
+HeaderLine.BorderSizePixel = 0
+HeaderLine.Parent = Header
+
+local TitleLbl = Instance.new("TextLabel")
+TitleLbl.Size = UDim2.new(0, 180, 0, 16)
+TitleLbl.Position = UDim2.fromOffset(12, 6)
+TitleLbl.BackgroundTransparency = 1
+TitleLbl.Font = Enum.Font.GothamBold
+TitleLbl.TextSize = 13
+TitleLbl.TextColor3 = C.Text
+TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+TitleLbl.Text = "Skibidi TD · Lobby"
+TitleLbl.Parent = Header
+
+local SubTitle = Instance.new("TextLabel")
+SubTitle.Size = UDim2.new(0, 210, 0, 14)
+SubTitle.Position = UDim2.fromOffset(12, 22)
+SubTitle.BackgroundTransparency = 1
+SubTitle.Font = Enum.Font.Gotham
+SubTitle.TextSize = 10
+SubTitle.TextColor3 = C.Muted
+SubTitle.TextXAlignment = Enum.TextXAlignment.Left
+SubTitle.Text = "Auto Crate Summon · " .. ACCOUNT_NAME
+SubTitle.TextTruncate = Enum.TextTruncate.AtEnd
+SubTitle.Parent = Header
+
+local StatusDot = Instance.new("Frame")
+StatusDot.Size = UDim2.fromOffset(7, 7)
+StatusDot.Position = UDim2.new(1, -106, 0.5, -3)
+StatusDot.BackgroundColor3 = C.Muted
+StatusDot.BorderSizePixel = 0
+StatusDot.Parent = Header
+addCorner(StatusDot, 4)
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.fromOffset(28, 26)
+MinBtn.Position = UDim2.new(1, -92, 0.5, -13)
+MinBtn.BackgroundColor3 = C.Row
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.TextSize = 14
+MinBtn.TextColor3 = C.Sub
+MinBtn.Text = "–"
+MinBtn.Parent = Header
+addCorner(MinBtn, 6)
+addStroke(MinBtn, C.Stroke, 1)
+
+local UnloadBtn = Instance.new("TextButton")
+UnloadBtn.Size = UDim2.fromOffset(52, 26)
+UnloadBtn.Position = UDim2.new(1, -59, 0.5, -13)
+UnloadBtn.BackgroundColor3 = Color3.fromRGB(58, 24, 28)
+UnloadBtn.Font = Enum.Font.GothamBold
+UnloadBtn.TextSize = 10
+UnloadBtn.TextColor3 = Color3.fromRGB(252, 165, 165)
+UnloadBtn.Text = "Unload"
+UnloadBtn.Parent = Header
+addCorner(UnloadBtn, 6)
+addStroke(UnloadBtn, Color3.fromRGB(122, 46, 52), 1)
+UI.UnloadBtn = UnloadBtn
+
+makeDraggable(Header, MainFrame, function(pos)
+    Config.WindowX = pos.X.Offset
+    Config.WindowY = pos.Y.Offset
+    saveConfig()
+end)
+
+local function setMinimized(state)
+    Hub.Minimized = state
+    MainFrame.Visible = not state
+    MiniPill.Visible = state
+end
+trackConn(MinBtn.MouseButton1Click:Connect(function() setMinimized(true) end))
+makeDraggable(MiniPill, MiniPill, nil, function() setMinimized(false) end)
+
+-- Tabs
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, 0, 0, 32)
+TabBar.Position = UDim2.fromOffset(0, 40)
+TabBar.BackgroundColor3 = C.Surface
+TabBar.BorderSizePixel = 0
+TabBar.Parent = MainFrame
+
+local TabLine = Instance.new("Frame")
+TabLine.Size = UDim2.new(1, 0, 0, 1)
+TabLine.Position = UDim2.new(0, 0, 1, -1)
+TabLine.BackgroundColor3 = C.Stroke
+TabLine.BorderSizePixel = 0
+TabLine.Parent = TabBar
+
+local TabNames = { "Summon", "Crates", "Configs" }
+local TabButtons, TabUnderlines = {}, {}
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, 0, 1, -94)
+Body.Position = UDim2.fromOffset(0, 72)
+Body.BackgroundTransparency = 1
+Body.ClipsDescendants = true
+Body.Parent = MainFrame
+
+local function switchTab(tabName)
+    Hub.ActiveTab = tabName
+    for _, name in ipairs(TabNames) do
+        local active = (name == tabName)
+        TabButtons[name].TextColor3 = active and C.Text or C.Muted
+        TabUnderlines[name].Visible = active
+        UI.Pages[name].Visible = active
+    end
+end
+
+for i, name in ipairs(TabNames) do
+    local w = 1 / #TabNames
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(w, 0, 1, 0)
+    btn.Position = UDim2.new((i - 1) * w, 0, 0, 0)
+    btn.BackgroundTransparency = 1
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 12
+    btn.TextColor3 = C.Muted
+    btn.Text = name
+    btn.Parent = TabBar
+    TabButtons[name] = btn
+
+    local ul = Instance.new("Frame")
+    ul.Size = UDim2.new(0.6, 0, 0, 2)
+    ul.Position = UDim2.new(0.2, 0, 1, -2)
+    ul.BackgroundColor3 = C.Accent
+    ul.BorderSizePixel = 0
+    ul.Visible = false
+    ul.Parent = btn
+    addCorner(ul, 1)
+    TabUnderlines[name] = ul
+
+    local page = Instance.new("ScrollingFrame")
+    page.Name = name .. "Page"
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 5
+    page.ScrollBarImageColor3 = C.Accent
+    page.ScrollBarImageTransparency = 0.25
+    page.ScrollingDirection = Enum.ScrollingDirection.Y
+    page.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+    page.CanvasSize = UDim2.fromOffset(0, 0)
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.ClipsDescendants = true
+    page.Visible = false
+    page.Parent = Body
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 10)
+    pad.PaddingBottom = UDim.new(0, 26)
+    pad.PaddingLeft = UDim.new(0, 10)
+    pad.PaddingRight = UDim.new(0, 14)
+    pad.Parent = page
+
+    local lay = Instance.new("UIListLayout")
+    lay.Padding = UDim.new(0, 9)
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.Parent = page
+
+    UI.Pages[name] = page
+    trackConn(btn.MouseButton1Click:Connect(function() switchTab(name) end))
+end
+
+local Footer = Instance.new("Frame")
+Footer.Size = UDim2.new(1, 0, 0, 22)
+Footer.Position = UDim2.new(0, 0, 1, -22)
+Footer.BackgroundColor3 = C.Surface
+Footer.BorderSizePixel = 0
+Footer.Parent = MainFrame
+
+local FooterLine = Instance.new("Frame")
+FooterLine.Size = UDim2.new(1, 0, 0, 1)
+FooterLine.BackgroundColor3 = C.Stroke
+FooterLine.BorderSizePixel = 0
+FooterLine.Parent = Footer
+
+local FooterLabel = Instance.new("TextLabel")
+FooterLabel.Size = UDim2.new(1, -18, 1, 0)
+FooterLabel.Position = UDim2.fromOffset(10, 0)
+FooterLabel.BackgroundTransparency = 1
+FooterLabel.Font = Enum.Font.Gotham
+FooterLabel.TextSize = 10
+FooterLabel.TextColor3 = C.Sub
+FooterLabel.TextXAlignment = Enum.TextXAlignment.Left
+FooterLabel.TextTruncate = Enum.TextTruncate.AtEnd
+FooterLabel.Text = "Ready"
+FooterLabel.Parent = Footer
+
+-- Component helpers
+local function createCard(parent, title)
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(1, 0, 0, 0)
+    card.AutomaticSize = Enum.AutomaticSize.Y
+    card.BackgroundColor3 = C.Card
+    card.BorderSizePixel = 0
+    card.Parent = parent
+    addCorner(card, 8)
+    addStroke(card, C.Stroke, 1)
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 9)
+    pad.PaddingBottom = UDim.new(0, 10)
+    pad.PaddingLeft = UDim.new(0, 10)
+    pad.PaddingRight = UDim.new(0, 10)
+    pad.Parent = card
+
+    local lay = Instance.new("UIListLayout")
+    lay.Padding = UDim.new(0, 7)
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.Parent = card
+
+    if title and title ~= "" then
+        local hdr = Instance.new("TextLabel")
+        hdr.Size = UDim2.new(1, 0, 0, 14)
+        hdr.BackgroundTransparency = 1
+        hdr.Font = Enum.Font.GothamBold
+        hdr.TextSize = 10
+        hdr.TextColor3 = C.Muted
+        hdr.TextXAlignment = Enum.TextXAlignment.Left
+        hdr.Text = title:upper()
+        hdr.Parent = card
+    end
+    return card
+end
+
+local function addCheckRow(parent, labelText, initialState, onChange, activeCol)
+    local state = (initialState == true)
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, 0, 0, 34)
+    row.BackgroundColor3 = C.Row
+    row.Text = ""
+    row.AutoButtonColor = false
+    row.Parent = parent
+    addCorner(row, 6)
+    local rs = addStroke(row, C.Stroke, 1)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -56, 1, 0)
+    lbl.Position = UDim2.fromOffset(10, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = C.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = labelText
+    lbl.Parent = row
+
+    local box = Instance.new("Frame")
+    box.Size = UDim2.fromOffset(22, 22)
+    box.Position = UDim2.new(1, -30, 0.5, -11)
+    box.BorderSizePixel = 0
+    box.Parent = row
+    addCorner(box, 5)
+    local bs = addStroke(box, C.Stroke, 1)
+
+    local mark = Instance.new("TextLabel")
+    mark.Size = UDim2.fromScale(1, 1)
+    mark.BackgroundTransparency = 1
+    mark.Font = Enum.Font.GothamBold
+    mark.TextSize = 12
+    mark.TextColor3 = Color3.new(1, 1, 1)
+    mark.Text = "✓"
+    mark.Parent = box
+
+    local function paint()
+        local col = activeCol or C.Green
+        box.BackgroundColor3 = state and col or C.Bg
+        bs.Color = state and col or C.Stroke
+        rs.Color = state and Color3.fromRGB(48, 86, 72) or C.Stroke
+        mark.Visible = state
+    end
+    paint()
+
+    trackConn(row.MouseButton1Click:Connect(function()
+        state = not state
+        paint()
+        if onChange then onChange(state) end
+    end))
+
+    return {
+        SetState = function(v)
+            state = (v == true)
+            paint()
+        end,
+    }
+end
+
+local function addStepperRow(parent, labelText, minV, maxV, stepV, initialV, formatFn, onChange)
+    local val = math.clamp(tonumber(initialV) or minV, minV, maxV)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 32)
+    row.BackgroundColor3 = C.Row
+    row.BorderSizePixel = 0
+    row.Parent = parent
+    addCorner(row, 6)
+    addStroke(row, C.Stroke, 1)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.48, 0, 1, 0)
+    lbl.Position = UDim2.fromOffset(10, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = C.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = labelText
+    lbl.Parent = row
+
+    local minus = Instance.new("TextButton")
+    minus.Size = UDim2.fromOffset(26, 24)
+    minus.Position = UDim2.new(0.50, 0, 0.5, -12)
+    minus.BackgroundColor3 = C.Surface
+    minus.Font = Enum.Font.GothamBold
+    minus.TextSize = 13
+    minus.TextColor3 = C.Text
+    minus.Text = "-"
+    minus.Parent = row
+    addCorner(minus, 5)
+    addStroke(minus, C.Stroke, 1)
+
+    local read = Instance.new("TextLabel")
+    read.Size = UDim2.new(0.50, -64, 0, 24)
+    read.Position = UDim2.new(0.50, 29, 0.5, -12)
+    read.BackgroundColor3 = C.Bg
+    read.Font = Enum.Font.GothamBold
+    read.TextSize = 11
+    read.TextColor3 = C.Accent
+    read.Text = formatFn(val)
+    read.Parent = row
+    addCorner(read, 5)
+
+    local plus = Instance.new("TextButton")
+    plus.Size = UDim2.fromOffset(26, 24)
+    plus.Position = UDim2.new(1, -31, 0.5, -12)
+    plus.BackgroundColor3 = C.Surface
+    plus.Font = Enum.Font.GothamBold
+    plus.TextSize = 13
+    plus.TextColor3 = C.Text
+    plus.Text = "+"
+    plus.Parent = row
+    addCorner(plus, 5)
+    addStroke(plus, C.Stroke, 1)
+
+    local function applyDelta(d)
+        val = math.clamp(math.floor((val + d) * 100 + 0.5) / 100, minV, maxV)
+        read.Text = formatFn(val)
+        if onChange then onChange(val) end
+    end
+
+    trackConn(minus.MouseButton1Click:Connect(function() applyDelta(-stepV) end))
+    trackConn(plus.MouseButton1Click:Connect(function() applyDelta(stepV) end))
+end
+
+local function addSliderRow(parent, labelText, minV, maxV, initialV, formatFn, onDrag, onCommit)
+    local val = math.clamp(math.floor((tonumber(initialV) or minV) + 0.5), minV, maxV)
+    local wrap = Instance.new("Frame")
+    wrap.Size = UDim2.new(1, 0, 0, 44)
+    wrap.BackgroundColor3 = C.Row
+    wrap.BorderSizePixel = 0
+    wrap.Parent = parent
+    addCorner(wrap, 6)
+    addStroke(wrap, C.Stroke, 1)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.65, 0, 0, 18)
+    lbl.Position = UDim2.fromOffset(10, 4)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = C.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = labelText
+    lbl.Parent = wrap
+
+    local read = Instance.new("TextLabel")
+    read.Size = UDim2.new(0.32, -10, 0, 18)
+    read.Position = UDim2.new(0.68, 0, 0, 4)
+    read.BackgroundTransparency = 1
+    read.Font = Enum.Font.GothamBold
+    read.TextSize = 11
+    read.TextColor3 = C.Accent
+    read.TextXAlignment = Enum.TextXAlignment.Right
+    read.Text = formatFn(val)
+    read.Parent = wrap
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, -20, 0, 6)
+    track.Position = UDim2.fromOffset(10, 29)
+    track.BackgroundColor3 = C.Bg
+    track.BorderSizePixel = 0
+    track.Parent = wrap
+    addCorner(track, 3)
+
+    local ratio = (val - minV) / math.max(1, maxV - minV)
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(ratio, 0, 1, 0)
+    fill.BackgroundColor3 = C.Accent
+    fill.BorderSizePixel = 0
+    fill.Parent = track
+    addCorner(fill, 3)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(14, 14)
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.Position = UDim2.fromScale(ratio, 0.5)
+    knob.BackgroundColor3 = C.Text
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    addCorner(knob, 7)
+
+    local hit = Instance.new("TextButton")
+    hit.Size = UDim2.new(1, 0, 0, 24)
+    hit.Position = UDim2.fromOffset(0, 20)
+    hit.BackgroundTransparency = 1
+    hit.Text = ""
+    hit.Parent = wrap
+
+    local sliding = false
+    local function setFromX(absX)
+        local w = math.max(1, track.AbsoluteSize.X)
+        local r = math.clamp((absX - track.AbsolutePosition.X) / w, 0, 1)
+        val = math.floor(minV + r * (maxV - minV) + 0.5)
+        local snapped = (val - minV) / math.max(1, maxV - minV)
+        fill.Size = UDim2.new(snapped, 0, 1, 0)
+        knob.Position = UDim2.fromScale(snapped, 0.5)
+        read.Text = formatFn(val)
+        if onDrag then onDrag(val) end
+    end
+
+    trackConn(hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            sliding = true
+            setFromX(input.Position.X)
+        end
+    end))
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            setFromX(input.Position.X)
+        end
+    end))
+    trackConn(UserInputService.InputEnded:Connect(function(input)
+        if sliding and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            sliding = false
+            if onCommit then onCommit(val) end
+        end
+    end))
+end
+
+-- ==================== TAB 1: SUMMON ====================
+local SummonPage = UI.Pages.Summon
+
+local StatsRow = Instance.new("Frame")
+StatsRow.Size = UDim2.new(1, 0, 0, 52)
+StatsRow.BackgroundTransparency = 1
+StatsRow.Parent = SummonPage
+
+local StatsLay = Instance.new("UIListLayout")
+StatsLay.FillDirection = Enum.FillDirection.Horizontal
+StatsLay.Padding = UDim.new(0, 7)
+StatsLay.Parent = StatsRow
+
+local function makeStatTile(title, accent)
+    local tile = Instance.new("Frame")
+    tile.Size = UDim2.new(1 / 3, -5, 1, 0)
+    tile.BackgroundColor3 = C.Card
+    tile.BorderSizePixel = 0
+    tile.Parent = StatsRow
+    addCorner(tile, 8)
+    addStroke(tile, C.Stroke, 1)
+
+    local tLbl = Instance.new("TextLabel")
+    tLbl.Size = UDim2.new(1, -12, 0, 14)
+    tLbl.Position = UDim2.fromOffset(8, 8)
+    tLbl.BackgroundTransparency = 1
+    tLbl.Font = Enum.Font.GothamBold
+    tLbl.TextSize = 9
+    tLbl.TextColor3 = C.Muted
+    tLbl.TextXAlignment = Enum.TextXAlignment.Left
+    tLbl.Text = title:upper()
+    tLbl.Parent = tile
+
+    local vLbl = Instance.new("TextLabel")
+    vLbl.Size = UDim2.new(1, -12, 0, 22)
+    vLbl.Position = UDim2.fromOffset(8, 23)
+    vLbl.BackgroundTransparency = 1
+    vLbl.Font = Enum.Font.GothamBold
+    vLbl.TextSize = 15
+    vLbl.TextColor3 = accent or C.Text
+    vLbl.TextXAlignment = Enum.TextXAlignment.Left
+    vLbl.Text = "0"
+    vLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    vLbl.Parent = tile
+    return tLbl, vLbl
+end
+
+local CurTitleLbl, CurValLbl = makeStatTile("Currency", C.Amber)
+local _, GemsValLbl = makeStatTile("Gems", C.Accent)
+local _, PullsValLbl = makeStatTile("Pulls", C.Green)
+
+-- Selected crate card
+local SelectedCard = createCard(SummonPage, "Selected Crate")
+local SelectedRow = Instance.new("Frame")
+SelectedRow.Size = UDim2.new(1, 0, 0, 34)
+SelectedRow.BackgroundColor3 = C.Row
+SelectedRow.BorderSizePixel = 0
+SelectedRow.Parent = SelectedCard
+addCorner(SelectedRow, 6)
+addStroke(SelectedRow, C.Stroke, 1)
+
+local SelectedNameLbl = Instance.new("TextLabel")
+SelectedNameLbl.Size = UDim2.new(1, -96, 0, 17)
+SelectedNameLbl.Position = UDim2.fromOffset(10, 3)
+SelectedNameLbl.BackgroundTransparency = 1
+SelectedNameLbl.Font = Enum.Font.GothamBold
+SelectedNameLbl.TextSize = 12
+SelectedNameLbl.TextColor3 = C.Text
+SelectedNameLbl.TextXAlignment = Enum.TextXAlignment.Left
+SelectedNameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+SelectedNameLbl.Text = "Common Crate"
+SelectedNameLbl.Parent = SelectedRow
+
+local SelectedSubLbl = Instance.new("TextLabel")
+SelectedSubLbl.Size = UDim2.new(1, -96, 0, 13)
+SelectedSubLbl.Position = UDim2.fromOffset(10, 18)
+SelectedSubLbl.BackgroundTransparency = 1
+SelectedSubLbl.Font = Enum.Font.Gotham
+SelectedSubLbl.TextSize = 10
+SelectedSubLbl.TextColor3 = C.Sub
+SelectedSubLbl.TextXAlignment = Enum.TextXAlignment.Left
+SelectedSubLbl.Text = "100 Coins each"
+SelectedSubLbl.Parent = SelectedRow
+
+local PickCrateBtn = Instance.new("TextButton")
+PickCrateBtn.Size = UDim2.fromOffset(78, 24)
+PickCrateBtn.Position = UDim2.new(1, -84, 0.5, -12)
+PickCrateBtn.BackgroundColor3 = Color3.fromRGB(30, 56, 98)
+PickCrateBtn.Font = Enum.Font.GothamBold
+PickCrateBtn.TextSize = 10
+PickCrateBtn.TextColor3 = Color3.new(1, 1, 1)
+PickCrateBtn.Text = "Choose"
+PickCrateBtn.Parent = SelectedRow
+addCorner(PickCrateBtn, 5)
+addStroke(PickCrateBtn, C.Accent, 1)
+trackConn(PickCrateBtn.MouseButton1Click:Connect(function() switchTab("Crates") end))
+
+-- Controls card
+local CtrlCard = createCard(SummonPage, "Auto Summon")
+
+Hub.UIControls.AutoSummon = addCheckRow(CtrlCard, "Auto Summon", Config.AutoSummon, function(state)
+    Config.AutoSummon = state
+    saveConfig()
+    addLog("Auto Summon -> " .. (state and "ON" or "OFF"))
+    Hub.UIDirty = true
+end, C.Green)
+
+-- Amount selector (1x, 3x, 9x)
+local AmtRow = Instance.new("Frame")
+AmtRow.Size = UDim2.new(1, 0, 0, 34)
+AmtRow.BackgroundTransparency = 1
+AmtRow.Parent = CtrlCard
+
+local AmtLay = Instance.new("UIListLayout")
+AmtLay.FillDirection = Enum.FillDirection.Horizontal
+AmtLay.Padding = UDim.new(0, 6)
+AmtLay.Parent = AmtRow
+
+local AmtBtns, AmtStrokes = {}, {}
+local function paintAmtBtns()
+    local entry = Hub.CrateByKey[Config.SelectedCrate]
+    local unitPrice = entry and entry.price or 0
+    for _, n in ipairs(OPEN_AMOUNTS) do
+        local sel = (Config.OpenAmount == n)
+        AmtBtns[n].BackgroundColor3 = sel and Color3.fromRGB(30, 56, 98) or C.Row
+        AmtBtns[n].TextColor3 = sel and C.Text or C.Sub
+        AmtStrokes[n].Color = sel and C.Accent or C.Stroke
+        AmtBtns[n].Text = unitPrice > 0 and string.format("%dx (%s)", n, formatNum(unitPrice * n)) or (tostring(n) .. "x")
+    end
+end
+
+for _, n in ipairs(OPEN_AMOUNTS) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1 / #OPEN_AMOUNTS, -4, 1, 0)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.Text = tostring(n) .. "x"
+    b.Parent = AmtRow
+    addCorner(b, 6)
+    AmtBtns[n] = b
+    AmtStrokes[n] = addStroke(b, C.Stroke, 1)
+    trackConn(b.MouseButton1Click:Connect(function()
+        Config.OpenAmount = n
+        paintAmtBtns()
+        saveConfig()
+        addLog("Open count -> " .. tostring(n) .. "x")
+    end))
+end
+paintAmtBtns()
+
+local OpenNowBtn = Instance.new("TextButton")
+OpenNowBtn.Size = UDim2.new(1, 0, 0, 32)
+OpenNowBtn.BackgroundColor3 = Color3.fromRGB(28, 102, 72)
+OpenNowBtn.Font = Enum.Font.GothamBold
+OpenNowBtn.TextSize = 12
+OpenNowBtn.TextColor3 = Color3.new(1, 1, 1)
+OpenNowBtn.Text = "Open Crate Now"
+OpenNowBtn.Parent = CtrlCard
+addCorner(OpenNowBtn, 6)
+addStroke(OpenNowBtn, C.Green, 1)
+trackConn(OpenNowBtn.MouseButton1Click:Connect(function()
+    spawnTracked(function()
+        performOpenCrate(Config.SelectedCrate, Config.OpenAmount, false)
+    end)
+end))
+
+addCheckRow(CtrlCard, "Drop to 3x / 1x if low", Config.FallbackLower, function(state)
+    Config.FallbackLower = state
+    saveConfig()
+end, C.Accent)
+
+addCheckRow(CtrlCard, "Auto-Hide Open Popup", Config.AutoDismissPopup, function(state)
+    Config.AutoDismissPopup = state
+    saveConfig()
+end, C.Accent)
+
+addStepperRow(CtrlCard, "Delay", 0.5, 10.0, 0.25, Config.SummonDelay, function(v)
+    return string.format("%.2fs", v)
+end, function(v)
+    Config.SummonDelay = v
+    saveConfig()
+end)
+
+-- ==================== TAB 2: CRATES ====================
+local CratesPage = UI.Pages.Crates
+local CratesCard = createCard(CratesPage, "Choose Crate")
+
+addCheckRow(CratesCard, "Show Off-Sale Crates", Config.ShowOffSale, function(state)
+    Config.ShowOffSale = state
+    saveConfig()
+    rebuildCrateCatalog()
+end, C.Amber)
+
+local CrateListContainer = Instance.new("Frame")
+CrateListContainer.Size = UDim2.new(1, 0, 0, 0)
+CrateListContainer.AutomaticSize = Enum.AutomaticSize.Y
+CrateListContainer.BackgroundTransparency = 1
+CrateListContainer.Parent = CratesCard
+
+local CrateListLay = Instance.new("UIListLayout")
+CrateListLay.Padding = UDim.new(0, 6)
+CrateListLay.SortOrder = Enum.SortOrder.LayoutOrder
+CrateListLay.Parent = CrateListContainer
+
+local function refreshCrateListUI()
+    for _, ch in ipairs(CrateListContainer:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    if #Hub.CrateCatalog == 0 then
+        local empty = Instance.new("TextLabel")
+        empty.Size = UDim2.new(1, 0, 0, 26)
+        empty.BackgroundTransparency = 1
+        empty.Font = Enum.Font.Gotham
+        empty.TextSize = 11
+        empty.TextColor3 = C.Muted
+        empty.Text = "No crates found."
+        empty.Parent = CrateListContainer
+        return
+    end
+    for i, entry in ipairs(Hub.CrateCatalog) do
+        local isSel = (entry.key == Config.SelectedCrate)
+        local row = Instance.new("TextButton")
+        row.LayoutOrder = i
+        row.Size = UDim2.new(1, 0, 0, 42)
+        row.BackgroundColor3 = isSel and Color3.fromRGB(28, 48, 84) or C.Row
+        row.Text = ""
+        row.AutoButtonColor = false
+        row.Parent = CrateListContainer
+        addCorner(row, 6)
+        addStroke(row, isSel and C.Accent or C.Stroke, 1)
+
+        local nameLbl = Instance.new("TextLabel")
+        nameLbl.Size = UDim2.new(1, -110, 0, 17)
+        nameLbl.Position = UDim2.fromOffset(10, 5)
+        nameLbl.BackgroundTransparency = 1
+        nameLbl.Font = Enum.Font.GothamBold
+        nameLbl.TextSize = 12
+        nameLbl.TextColor3 = C.Text
+        nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+        nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        nameLbl.Text = entry.name .. (entry.onSale and "" or " (Off-Sale)")
+        nameLbl.Parent = row
+
+        local bal = getCachedCurrency(entry.currency)
+        local subLbl = Instance.new("TextLabel")
+        subLbl.Size = UDim2.new(1, -110, 0, 14)
+        subLbl.Position = UDim2.fromOffset(10, 22)
+        subLbl.BackgroundTransparency = 1
+        subLbl.Font = Enum.Font.Gotham
+        subLbl.TextSize = 10
+        subLbl.TextColor3 = C.Sub
+        subLbl.TextXAlignment = Enum.TextXAlignment.Left
+        subLbl.Text = string.format("%s %s  ·  You: %s", formatNum(entry.price), entry.currency, formatNum(bal))
+        subLbl.Parent = row
+
+        local badge = Instance.new("TextLabel")
+        badge.Size = UDim2.fromOffset(78, 22)
+        badge.Position = UDim2.new(1, -86, 0.5, -11)
+        badge.BackgroundColor3 = isSel and C.Accent or C.Bg
+        badge.Font = Enum.Font.GothamBold
+        badge.TextSize = 10
+        badge.TextColor3 = isSel and Color3.new(1, 1, 1) or C.Sub
+        badge.Text = isSel and "SELECTED" or "SELECT"
+        badge.Parent = row
+        addCorner(badge, 5)
+
+        trackConn(row.MouseButton1Click:Connect(function()
+            Config.SelectedCrate = entry.key
+            saveConfig()
+            addLog("Selected crate: " .. entry.name .. " (" .. entry.key .. ")")
+            Hub.CratesDirty = true
+            Hub.UIDirty = true
+            switchTab("Summon")
+        end))
+    end
+end
+
+-- ==================== TAB 3: CONFIGS & LOGS ====================
+local ConfigsPage = UI.Pages.Configs
+
+local AcctCard = createCard(ConfigsPage, "Account")
+local AcctLbl = Instance.new("TextLabel")
+AcctLbl.Size = UDim2.new(1, 0, 0, 26)
+AcctLbl.BackgroundColor3 = C.Row
+AcctLbl.Font = Enum.Font.GothamMedium
+AcctLbl.TextSize = 11
+AcctLbl.TextColor3 = C.Green
+AcctLbl.TextXAlignment = Enum.TextXAlignment.Left
+AcctLbl.Text = "  " .. ACCOUNT_NAME .. "  (" .. ACCOUNT_ID .. ")"
+AcctLbl.Parent = AcctCard
+addCorner(AcctLbl, 5)
+addStroke(AcctLbl, C.Stroke, 1)
+
+local SysCard = createCard(ConfigsPage, "System")
+addCheckRow(SysCard, "Auto Execute", initialLoaderCfg.autoExecute, function(state)
+    local cfg = readLoaderSettings()
+    cfg.autoExecute = state
+    saveLoaderSettings(cfg)
+    if state then
+        armTeleportReloadIfEnabled(true)
+        addLog("Auto Execute -> ON")
+    else
+        addLog("Auto Execute -> OFF")
+    end
+end, C.Accent)
+
+addSliderRow(SysCard, "FPS Cap (Per Account)", 1, 60, Config.FPSCap, function(v)
+    return tostring(v) .. " FPS"
+end, function(v)
+    applyFpsCap(v)
+end, function(v)
+    applyFpsCap(v)
+    saveConfig()
+end)
+
+addCheckRow(SysCard, "Anti-AFK", Config.AntiAFK, function(state)
+    Config.AntiAFK = state
+    syncAntiAFKState()
+    saveConfig()
+    addLog("Anti-AFK -> " .. (state and ("ON (" .. Config.AntiAFKMode .. ")") or "OFF"))
+end, C.Green)
+
+do
+    local idx = table.find(AFK_MODES, Config.AntiAFKMode) or 1
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 30)
+    row.BackgroundColor3 = C.Row
+    row.Parent = SysCard
+    addCorner(row, 6)
+    addStroke(row, C.Stroke, 1)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.42, 0, 1, 0)
+    lbl.Position = UDim2.fromOffset(10, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextColor3 = C.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = "AFK Mode"
+    lbl.Parent = row
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.56, -8, 0, 22)
+    btn.Position = UDim2.new(0.44, 0, 0.5, -11)
+    btn.BackgroundColor3 = C.Surface
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 10
+    btn.TextColor3 = C.Accent
+    btn.Text = AFK_MODES[idx]
+    btn.Parent = row
+    addCorner(btn, 4)
+    addStroke(btn, C.Stroke, 1)
+    trackConn(btn.MouseButton1Click:Connect(function()
+        idx = (idx % #AFK_MODES) + 1
+        Config.AntiAFKMode = AFK_MODES[idx]
+        btn.Text = Config.AntiAFKMode
+        syncAntiAFKState()
+        saveConfig()
+        addLog("AFK Mode -> " .. Config.AntiAFKMode)
+    end))
+end
+
+local LogCard = createCard(ConfigsPage, "Logs")
+local LogScroll = Instance.new("ScrollingFrame")
+LogScroll.Size = UDim2.new(1, 0, 0, 145)
+LogScroll.BackgroundColor3 = C.Bg
+LogScroll.BorderSizePixel = 0
+LogScroll.ScrollBarThickness = 3
+LogScroll.ScrollBarImageColor3 = C.Stroke
+LogScroll.CanvasSize = UDim2.fromOffset(0, 0)
+LogScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+LogScroll.Parent = LogCard
+addCorner(LogScroll, 6)
+addStroke(LogScroll, C.Stroke, 1)
+
+local LogBox = Instance.new("TextLabel")
+LogBox.Size = UDim2.new(1, -12, 0, 0)
+LogBox.Position = UDim2.fromOffset(6, 6)
+LogBox.AutomaticSize = Enum.AutomaticSize.Y
+LogBox.BackgroundTransparency = 1
+LogBox.Font = Enum.Font.Code
+LogBox.TextSize = 10
+LogBox.TextColor3 = C.Sub
+LogBox.TextXAlignment = Enum.TextXAlignment.Left
+LogBox.TextYAlignment = Enum.TextYAlignment.Top
+LogBox.TextWrapped = true
+LogBox.Text = ""
+LogBox.Parent = LogScroll
+
+local LogBtnRow = Instance.new("Frame")
+LogBtnRow.Size = UDim2.new(1, 0, 0, 28)
+LogBtnRow.BackgroundTransparency = 1
+LogBtnRow.Parent = LogCard
+
+local CopyBtn = Instance.new("TextButton")
+CopyBtn.Size = UDim2.new(0.5, -3, 1, 0)
+CopyBtn.BackgroundColor3 = Color3.fromRGB(30, 56, 98)
+CopyBtn.Font = Enum.Font.GothamBold
+CopyBtn.TextSize = 11
+CopyBtn.TextColor3 = Color3.new(1, 1, 1)
+CopyBtn.Text = "Copy"
+CopyBtn.Parent = LogBtnRow
+addCorner(CopyBtn, 6)
+addStroke(CopyBtn, C.Accent, 1)
+
+local ClearBtn = Instance.new("TextButton")
+ClearBtn.Size = UDim2.new(0.5, -3, 1, 0)
+ClearBtn.Position = UDim2.new(0.5, 3, 0, 0)
+ClearBtn.BackgroundColor3 = C.Row
+ClearBtn.Font = Enum.Font.GothamBold
+ClearBtn.TextSize = 11
+ClearBtn.TextColor3 = C.Text
+ClearBtn.Text = "Clear"
+ClearBtn.Parent = LogBtnRow
+addCorner(ClearBtn, 6)
+addStroke(ClearBtn, C.Stroke, 1)
+
+trackConn(CopyBtn.MouseButton1Click:Connect(function()
+    if copyToClipboard(table.concat(Hub.Logs, "\n")) then
+        addLog("Copied " .. tostring(#Hub.Logs) .. " lines.")
+    else
+        addLog("Clipboard unavailable.")
+    end
+end))
+trackConn(ClearBtn.MouseButton1Click:Connect(function()
+    table.clear(Hub.Logs)
+    Hub.UIDirty = true
+end))
+
+function UI.RefreshAll()
+    if not isAlive() then return end
+    local entry = Hub.CrateByKey[Config.SelectedCrate]
+    local curName = entry and entry.currency or "Coins"
+    local curBal = getCachedCurrency(curName)
+    local gemsBal = getCachedCurrency("Gems")
+
+    CurTitleLbl.Text = curName:upper()
+    CurValLbl.Text = formatNum(curBal)
+    GemsValLbl.Text = formatNum(gemsBal)
+    PullsValLbl.Text = tostring(Hub.SessionPulls)
+
+    if entry then
+        SelectedNameLbl.Text = entry.name
+        SelectedSubLbl.Text = string.format("%s %s each  ·  %s", formatNum(entry.price), entry.currency, entry.onSale and "On Sale" or "Off-Sale")
+        OpenNowBtn.Text = string.format("Open %dx %s (%s)", Config.OpenAmount, entry.name, formatNum(entry.price * Config.OpenAmount))
+    else
+        SelectedNameLbl.Text = "No crate selected"
+        SelectedSubLbl.Text = "Tap Choose to pick one"
+        OpenNowBtn.Text = "Open Crate Now"
+    end
+    paintAmtBtns()
+
+    StatusDot.BackgroundColor3 = Hub.Summoning and C.Amber or (Config.AutoSummon and C.Green or C.Muted)
+    MiniPill.Text = string.format("%s %s  |  %s", curName, formatNum(curBal), Config.AutoSummon and "ON" or "IDLE")
+
+    LogBox.Text = table.concat(Hub.Logs, "\n")
+    if #Hub.Logs > 0 then
+        FooterLabel.Text = Hub.Logs[#Hub.Logs]
+    end
+end
+
+function UI.RefreshCrates()
+    if not isAlive() then return end
+    refreshCrateListUI()
+end
+
+switchTab("Summon")
+end
+
+initUI()
+
+-- FPS cap lock against Roblox focus/menu resets
+do
+    local function reapplyFpsSoon()
+        if not isAlive() then return end
+        local now = os.clock()
+        if (now - Hub.LastFpsReapplyAt) < 0.15 then return end
+        Hub.LastFpsReapplyAt = now
+        applyFpsCap(Config.FPSCap)
+        task.delay(0.08, function()
+            if isAlive() then applyFpsCap(Config.FPSCap) end
+        end)
+    end
+    trackConn(UserInputService.WindowFocused:Connect(reapplyFpsSoon))
+    trackConn(UserInputService.WindowFocusReleased:Connect(reapplyFpsSoon))
+    trackConn(UserInputService.InputEnded:Connect(function(inp)
+        local t = inp.UserInputType
+        if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2 or t == Enum.UserInputType.Touch or t == Enum.UserInputType.Keyboard then
+            reapplyFpsSoon()
+        end
+    end))
+    pcall(function()
+        trackConn(GuiService.MenuOpened:Connect(reapplyFpsSoon))
+        trackConn(GuiService.MenuClosed:Connect(reapplyFpsSoon))
+    end)
+end
+
+-- Unload
+function Hub:Unload(opts)
+    if not self.Alive then return end
+    local fromReload = type(opts) == "table" and opts.fromReload == true
+    self.Alive = false
+    pcall(applyFpsCap, 60)
+    pcall(setIdledDisabled, false)
+
+    for _, conn in ipairs(self.Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(self.Connections)
+
+    for _, co in ipairs(self.Threads) do
+        pcall(task.cancel, co)
+    end
+    table.clear(self.Threads)
+
+    for _, inst in ipairs(self.DestroyTargets) do
+        if inst and inst.Parent then
+            pcall(function() inst:Destroy() end)
+        end
+    end
+    table.clear(self.DestroyTargets)
+
+    if not fromReload then
+        local cfg = readLoaderSettings()
+        cfg.userUnloaded = true
+        saveLoaderSettings(cfg)
+    end
+    if ENV.SkibTD_Lobby == self then
+        ENV.SkibTD_Lobby = nil
+    end
+end
+
+trackConn(UI.UnloadBtn.MouseButton1Click:Connect(function()
+    Hub:Unload({ fromReload = false })
+end))
+
+-- Anti-AFK (zero screen/camera/cursor change)
+syncAntiAFKState()
+trackConn(LocalPlayer.Idled:Connect(function()
+    runAntiAFKPulse(true)
+end))
+
+-- Isolated UI Refresh Loop (prevents thread capability errors after InvokeServer)
+spawnTracked(function()
+    while isAlive() do
+        if Hub.CratesDirty then
+            Hub.CratesDirty = false
+            pcall(UI.RefreshCrates)
+        end
+        if Hub.UIDirty then
+            Hub.UIDirty = false
+            pcall(UI.RefreshAll)
+        else
+            pcall(UI.RefreshAll)
+        end
+        task.wait(0.45)
+    end
+end)
+
+-- Background Automation Loop (sole owner of Replica / Remote calls)
+spawnTracked(function()
+    pcall(refreshCurrencyCache)
+    local entry = Hub.CrateByKey[Config.SelectedCrate]
+    addLog(string.format("Ready (%s | %d crates | Selected: %s)", ACCOUNT_NAME, #Hub.CrateCatalog, entry and entry.name or Config.SelectedCrate))
+    Hub.CratesDirty = true
+    Hub.UIDirty = true
+
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = "Skibidi TD",
+            Text = "Lobby hub loaded (" .. ACCOUNT_NAME .. ")",
+            Duration = 3,
+        })
+    end)
+
+    local lastAfk = os.clock()
+    local lastFpsKeep = os.clock()
+    local lastCache = os.clock()
+
+    while isAlive() do
+        if (os.clock() - lastCache) >= 0.6 then
+            lastCache = os.clock()
+            pcall(refreshCurrencyCache)
+        end
+
+        if (os.clock() - lastFpsKeep) >= 0.6 then
+            lastFpsKeep = os.clock()
+            applyFpsCap(Config.FPSCap)
+        end
+
+        if Config.AntiAFK and (os.clock() - lastAfk) >= 90 then
+            lastAfk = os.clock()
+            pcall(runAntiAFKPulse, false)
+        end
+
+        if Config.AutoSummon and not Hub.Summoning then
+            local elapsed = os.clock() - Hub.LastSummonAt
+            if elapsed >= Config.SummonDelay then
+                local okCall, errCall = pcall(performOpenCrate, Config.SelectedCrate, Config.OpenAmount, true)
+                if not okCall then
+                    Hub.Summoning = false
+                    if (os.clock() - Hub.LastWarnErr) >= 15 then
+                        Hub.LastWarnErr = os.clock()
+                        addLog("Retry after error: " .. tostring(errCall))
+                    end
+                end
+            end
+        end
+
+        task.wait(0.25)
+    end
+end)
