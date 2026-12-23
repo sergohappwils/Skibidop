@@ -401,6 +401,8 @@ local Hub = {
         AutoSkip = false,
         GameOver = false,
         AbilityUnitCount = 0,
+        AbilityReadyCount = 0,
+        AbilityLockHint = "",
         AbilitiesUsed = 0,
     },
     Connections = {},
@@ -1080,6 +1082,10 @@ end
 local function getUnitAbilityList(unitId)
     if not UnitsModule or not AbilitiesModule then return nil end
     local uDef = UnitsModule[unitId]
+    if type(uDef) ~= "table" and type(unitId) == "string" then
+        local noSpace = unitId:gsub("%s+", "")
+        uDef = UnitsModule[noSpace]
+    end
     if type(uDef) ~= "table" or uDef.Ability == nil then return nil end
 
     local rawAb = uDef.Ability
@@ -1130,6 +1136,17 @@ local function getUnitAbilityList(unitId)
     return (#out > 0) and out or nil
 end
 
+local function getUnitLevelSafe(u, existing)
+    local lvl = tonumber(u.Level)
+    if not lvl and u.ServerPart and typeof(u.ServerPart) == "Instance" then
+        lvl = tonumber(u.ServerPart:GetAttribute("UnitLevel"))
+    end
+    if not lvl and u.Model and typeof(u.Model) == "Instance" then
+        lvl = tonumber(u.Model:GetAttribute("UnitLevel"))
+    end
+    return lvl or (existing and existing.level) or 1
+end
+
 local function syncExistingUnitsForAbilities()
     if not UnitRendering or type(UnitRendering.CreatedUnits) ~= "table" then return end
     for uid, u in pairs(UnitRendering.CreatedUnits) do
@@ -1137,7 +1154,7 @@ local function syncExistingUnitsForAbilities()
             local uId = tostring(u.Name or u.NameID or u.ID or "")
             if uId ~= "" then
                 local existing = Hub.UIDToInfo[uid]
-                local lvl = tonumber(u.Level) or (existing and existing.level) or 1
+                local lvl = getUnitLevelSafe(u, existing)
                 if not existing then
                     local pos = (typeof(u.CFrame) == "CFrame" and u.CFrame.Position) or Vector3.zero
                     Hub.UIDToInfo[uid] = { id = uId, level = lvl, slot = tonumber(u.Slot) or 1, pos = pos, rot = tonumber(u.Rotation) or 0 }
@@ -1156,16 +1173,40 @@ local function syncExistingUnitsForAbilities()
     end
 end
 
+local lastAbFailLogAt = 0
+
 local function tickAutoAbilities()
     syncExistingUnitsForAbilities()
 
     local abUnits = 0
+    local readyCount = 0
+    local lockHint = ""
     for _, info in pairs(Hub.UIDToInfo) do
-        if getUnitAbilityList(info.id) then
+        local abList = getUnitAbilityList(info.id)
+        if abList then
             abUnits = abUnits + 1
+            local curLv = tonumber(info.level) or 1
+            local unitHasUnlocked = false
+            local lowestMinLv = nil
+            for _, ab in ipairs(abList) do
+                if not (Config.SkipPositionalAbilities and ab.positional) then
+                    if curLv >= ab.minLevel then
+                        unitHasUnlocked = true
+                    elseif not lowestMinLv or ab.minLevel < lowestMinLv then
+                        lowestMinLv = ab.minLevel
+                    end
+                end
+            end
+            if unitHasUnlocked then
+                readyCount = readyCount + 1
+            elseif lowestMinLv and lockHint == "" then
+                lockHint = string.format("%s Lv%d/%d", info.id, curLv, lowestMinLv)
+            end
         end
     end
     Hub.Display.AbilityUnitCount = abUnits
+    Hub.Display.AbilityReadyCount = readyCount
+    Hub.Display.AbilityLockHint = lockHint
     Hub.Display.AbilitiesUsed = Hub.AbilitiesUsed
 
     if not Config.AutoAbilities or Hub.AbilityBusy or not UseAbilityRF or Hub.Display.GameOver or Hub.Display.Wave < 1 then
@@ -1196,7 +1237,7 @@ local function tickAutoAbilities()
                         Hub.AbilityBusy = false
 
                         local cdSec = math.max(0.5, ab.cooldown / spd)
-                        local nextTime = (ok and res ~= false) and (os.clock() + cdSec) or (os.clock() + 1.5)
+                        local nextTime = (ok and res ~= false) and (os.clock() + cdSec) or (os.clock() + 2.0)
                         if ab.globalCooldown then
                             Hub.GlobalAbilityCooldowns[ab.id] = nextTime
                         else
@@ -1208,6 +1249,9 @@ local function tickAutoAbilities()
                             Hub.AbilitiesUsed = Hub.AbilitiesUsed + 1
                             Hub.Display.AbilitiesUsed = Hub.AbilitiesUsed
                             addLog(string.format("Ability: %s (%s Lv%d, %.0fs cd)", ab.name, info.id, curLv, cdSec))
+                        elseif (os.clock() - lastAbFailLogAt) >= 8.0 then
+                            lastAbFailLogAt = os.clock()
+                            addLog(string.format("Ability failed: %s (%s) -> %s", ab.name, info.id, tostring(res)))
                         end
                     end
                 end
@@ -2717,7 +2761,15 @@ function UI.RefreshAll()
     LogBox.Text = table.concat(Hub.Logs, "\n")
     if #Hub.Logs > 0 then FooterLbl.Text = Hub.Logs[#Hub.Logs] end
     if AbilityStatusLbl then
-        AbilityStatusLbl.Text = string.format("  Units w/ abilities: %d  |  Used: %d", d.AbilityUnitCount or 0, d.AbilitiesUsed or 0)
+        local totalAb = d.AbilityUnitCount or 0
+        local readyAb = d.AbilityReadyCount or 0
+        local usedAb = d.AbilitiesUsed or 0
+        local hint = d.AbilityLockHint or ""
+        if totalAb > 0 and readyAb == 0 and hint ~= "" then
+            AbilityStatusLbl.Text = string.format("  Ready: 0/%d (locked: %s) | Used: %d", totalAb, hint, usedAb)
+        else
+            AbilityStatusLbl.Text = string.format("  Ready: %d/%d | Used: %d", readyAb, totalAb, usedAb)
+        end
     end
 end
 
