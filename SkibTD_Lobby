@@ -296,16 +296,21 @@ local function safeRequire(inst)
 end
 
 local CratesModule, UnitsModule, CurrenciesModule, TraitsModule, TraitRaritiesModule, ReplicaModule, KnitModule
+local CampaignConfigsModule, GenericMapConfigsModule, DifficultyConfigsModule
 local CrateService, OpenCrateRF, CrateOpenedRE
 local TraitService, RollTraitRF, SetIgnoredRF, ClientReceivedRollRE
+local GameQueueService, ListenForMenuInputRE, CampaignClassicService, FetchActsAccessRF
 local lastDepsScanAt = 0
 
 local function resolveDeps(maxWaitSec)
     local now = os.clock()
     if (maxWaitSec or 0) <= 0 then
         local allReady = CratesModule and UnitsModule and TraitsModule and TraitRaritiesModule and ReplicaModule
+            and CampaignConfigsModule and GenericMapConfigsModule and DifficultyConfigsModule
             and (OpenCrateRF or CrateService) and CrateOpenedRE
             and (RollTraitRF or TraitService) and ClientReceivedRollRE
+            and (ListenForMenuInputRE or GameQueueService)
+            and (FetchActsAccessRF or CampaignClassicService)
         if allReady then
             return
         end
@@ -321,6 +326,8 @@ local function resolveDeps(maxWaitSec)
         local src = ReplicatedStorage:FindFirstChild("Source")
         local pkgs = ReplicatedStorage:FindFirstChild("Packages")
         local sharedUI = ReplicatedStorage:FindFirstChild("SharedUI")
+        local skibShared = ReplicatedStorage:FindFirstChild("SkibShared")
+        local skibCfgs = skibShared and skibShared:FindFirstChild("SkibLayer") and skibShared.SkibLayer:FindFirstChild("Configs")
 
         if not CratesModule and idx then
             CratesModule = safeRequire(idx:FindFirstChild("Crates"))
@@ -340,25 +347,40 @@ local function resolveDeps(maxWaitSec)
                 TraitRaritiesModule = safeRequire(cfgs:FindFirstChild("TraitRarities"))
             end
         end
+        if not CampaignConfigsModule and skibCfgs then
+            CampaignConfigsModule = safeRequire(skibCfgs:FindFirstChild("CampaignConfigs"))
+        end
+        if not GenericMapConfigsModule and skibCfgs then
+            GenericMapConfigsModule = safeRequire(skibCfgs:FindFirstChild("GenericMapConfigs"))
+        end
+        if not DifficultyConfigsModule and skibCfgs then
+            DifficultyConfigsModule = safeRequire(skibCfgs:FindFirstChild("DifficultyConfigs"))
+        end
         if not ReplicaModule and src then
             ReplicaModule = safeRequire(src:FindFirstChild("Replica"))
         end
         if not KnitModule and pkgs then
             KnitModule = safeRequire(pkgs:FindFirstChild("Knit"))
         end
-        if not CrateService and KnitModule and type(KnitModule.GetService) == "function" then
-            local okS, svc = pcall(KnitModule.GetService, "CrateService")
-            if okS and svc then
-                CrateService = svc
+        if KnitModule and type(KnitModule.GetService) == "function" then
+            if not CrateService then
+                local okS, svc = pcall(KnitModule.GetService, "CrateService")
+                if okS and svc then CrateService = svc end
+            end
+            if not TraitService then
+                local okT, tsvc = pcall(KnitModule.GetService, "TraitService")
+                if okT and tsvc then TraitService = tsvc end
+            end
+            if not GameQueueService then
+                local okQ, qsvc = pcall(KnitModule.GetService, "GameQueueService")
+                if okQ and qsvc then GameQueueService = qsvc end
+            end
+            if not CampaignClassicService then
+                local okC, csvc = pcall(KnitModule.GetService, "CampaignClassicService")
+                if okC and csvc then CampaignClassicService = csvc end
             end
         end
-        if not TraitService and KnitModule and type(KnitModule.GetService) == "function" then
-            local okT, tsvc = pcall(KnitModule.GetService, "TraitService")
-            if okT and tsvc then
-                TraitService = tsvc
-            end
-        end
-        if (not OpenCrateRF or not CrateOpenedRE or not RollTraitRF or not SetIgnoredRF or not ClientReceivedRollRE) and pkgs and pkgs:FindFirstChild("_Index") then
+        if (not OpenCrateRF or not CrateOpenedRE or not RollTraitRF or not SetIgnoredRF or not ClientReceivedRollRE or not ListenForMenuInputRE or not FetchActsAccessRF) and pkgs and pkgs:FindFirstChild("_Index") then
             for _, d in ipairs(pkgs._Index:GetDescendants()) do
                 if d.Name == "CrateService" and d:IsA("Folder") then
                     local rf = d:FindFirstChild("RF")
@@ -375,11 +397,21 @@ local function resolveDeps(maxWaitSec)
                     if re then
                         ClientReceivedRollRE = ClientReceivedRollRE or re:FindFirstChild("ClientReceivedRoll")
                     end
+                elseif d.Name == "GameQueueService" and d:IsA("Folder") then
+                    local re = d:FindFirstChild("RE")
+                    if re then
+                        ListenForMenuInputRE = ListenForMenuInputRE or re:FindFirstChild("ListenForMenuInput")
+                    end
+                elseif d.Name == "CampaignClassicService" and d:IsA("Folder") then
+                    local rf = d:FindFirstChild("RF")
+                    if rf then
+                        FetchActsAccessRF = FetchActsAccessRF or rf:FindFirstChild("FetchActsAccess")
+                    end
                 end
             end
         end
 
-        if (CratesModule and (OpenCrateRF or CrateService) and TraitsModule and (RollTraitRF or TraitService)) or os.clock() >= deadline then
+        if (CratesModule and (OpenCrateRF or CrateService) and TraitsModule and (RollTraitRF or TraitService) and (ListenForMenuInputRE or GameQueueService)) or os.clock() >= deadline then
             break
         end
         task.wait(0.15)
@@ -427,6 +459,19 @@ local Hub = {
     TraitStatusMsg = "Select a unit & highlight Keep trait(s)",
     TraitStatusCol = "sub",
     TraitUnitSearch = "",
+    ModesDirty = true,
+    ModeCatalog = {},
+    ModeById = {},
+    ModeAccessCache = {},
+    ModePlayNowReq = false,
+    ModeFindNowReq = false,
+    ModeRefreshReq = false,
+    ModeCancelTP = false,
+    ModeTPDeadline = 0,
+    ModeTPArmed = false,
+    ModeTPFired = false,
+    ModeStatusMsg = "Pick gamemode, map, stage & difficulty",
+    ModeStatusCol = "sub",
     CurrencyCache = {},
     CachedReplicaData = nil,
     Connections = {},
@@ -472,6 +517,13 @@ local Config = {
     KeepTraits = {},
     SelectedTraitUnitId = "",
     TraitRollDelay = 0.1,
+    AutoTP = false,
+    AutoTPDelay = 10,
+    ModeCategory = "Classic",
+    ModeMapId = "ToiletTown",
+    ModeActId = "Act1",
+    ModeDiffId = "Normal",
+    ModeMatchType = "PlayGame",
     FPSCap = 60,
     AntiAFK = true,
     AntiAFKMode = "Combo (All Safe)",
@@ -512,6 +564,27 @@ local function loadConfig()
     end
     if type(s.TraitRollDelay) == "number" then
         Config.TraitRollDelay = math.clamp(math.floor(s.TraitRollDelay * 1000 + 0.5) / 1000, 0.05, 5.0)
+    end
+    if type(s.AutoTP) == "boolean" then
+        Config.AutoTP = s.AutoTP
+    end
+    if type(s.AutoTPDelay) == "number" then
+        Config.AutoTPDelay = math.clamp(math.floor(s.AutoTPDelay + 0.5), 1, 120)
+    end
+    if type(s.ModeCategory) == "string" and s.ModeCategory ~= "" then
+        Config.ModeCategory = s.ModeCategory
+    end
+    if type(s.ModeMapId) == "string" and s.ModeMapId ~= "" then
+        Config.ModeMapId = s.ModeMapId
+    end
+    if type(s.ModeActId) == "string" then
+        Config.ModeActId = s.ModeActId
+    end
+    if type(s.ModeDiffId) == "string" then
+        Config.ModeDiffId = s.ModeDiffId
+    end
+    if s.ModeMatchType == "PlayGame" or s.ModeMatchType == "FindGame" then
+        Config.ModeMatchType = s.ModeMatchType
     end
     if type(s.FPSCap) == "number" then
         Config.FPSCap = math.clamp(math.floor(s.FPSCap + 0.5), 1, 60)
@@ -742,6 +815,7 @@ local function getUnitDisplayName(unitKey)
 end
 
 local function rebuildTraitCatalog()
+
     table.clear(Hub.TraitCatalog)
     table.clear(Hub.TraitByKey)
     if type(TraitsModule) ~= "table" then
@@ -1122,6 +1196,502 @@ local function performTraitRollOnce(fromAuto)
 end
 
 rebuildTraitCatalog()
+
+-- ==================== DYNAMIC GAMEMODES CATALOG & AUTO TP ====================
+local function setModeStatus(msg, colKey)
+    Hub.ModeStatusMsg = tostring(msg or "")
+    Hub.ModeStatusCol = colKey or "sub"
+    Hub.UIDirty = true
+end
+
+local function deriveModeAccess(val)
+    if val == true then
+        return true
+    end
+    if type(val) == "table" then
+        for _, v in pairs(val) do
+            if v == true or (type(v) == "table" and deriveModeAccess(v)) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function isSelectionUnlocked(modeEntry, mapEntry, actEntry, diffEntry)
+    if not modeEntry or not modeEntry.usesAccess then
+        return true
+    end
+    if not mapEntry then return false end
+    local arcTbl = Hub.ModeAccessCache[mapEntry.id]
+    if not arcTbl then
+        -- Access not loaded yet; don't falsely lock everything
+        return (next(Hub.ModeAccessCache) == nil)
+    end
+    if not actEntry then
+        return deriveModeAccess(arcTbl)
+    end
+    local actTbl = arcTbl[actEntry.id]
+    if not diffEntry then
+        return deriveModeAccess(actTbl)
+    end
+    if type(actTbl) == "table" then
+        return actTbl[diffEntry.id] == true
+    end
+    return actTbl == true
+end
+
+local function validateModeSelection(silent)
+    local mode = Hub.ModeById[Config.ModeCategory]
+    if not mode then
+        mode = Hub.ModeCatalog[1]
+        if mode then
+            if not silent then addLog("Saved mode missing — switched to " .. mode.name) end
+            Config.ModeCategory = mode.id
+        else
+            return false
+        end
+    end
+
+    local map = mode.mapById[Config.ModeMapId]
+    if not map then
+        map = mode.maps[1]
+        if map then
+            if not silent then addLog("Saved map missing — switched to " .. map.name) end
+            Config.ModeMapId = map.id
+        else
+            return false
+        end
+    end
+
+    if #map.acts > 0 then
+        local act = map.actById[Config.ModeActId]
+        if not act then
+            act = map.acts[1]
+            if act then
+                if not silent then addLog("Saved stage missing — switched to " .. act.name) end
+                Config.ModeActId = act.id
+            end
+        end
+        if act and #act.diffs > 0 then
+            if not act.diffById[Config.ModeDiffId] then
+                if not silent then addLog("Saved difficulty missing — switched to " .. act.diffs[1].name) end
+                Config.ModeDiffId = act.diffs[1].id
+            end
+        else
+            Config.ModeDiffId = ""
+        end
+    else
+        Config.ModeActId = ""
+        if #map.diffs > 0 then
+            if not map.diffById[Config.ModeDiffId] then
+                if not silent then addLog("Saved difficulty missing — switched to " .. map.diffs[1].name) end
+                Config.ModeDiffId = map.diffs[1].id
+            end
+        else
+            Config.ModeDiffId = ""
+        end
+    end
+    return true
+end
+
+local function refreshModeAccessCache()
+    if not FetchActsAccessRF and not CampaignClassicService then
+        return
+    end
+    local ok, res = pcall(function()
+        if FetchActsAccessRF and FetchActsAccessRF:IsA("RemoteFunction") then
+            return FetchActsAccessRF:InvokeServer()
+        elseif CampaignClassicService and type(CampaignClassicService.FetchActsAccess) == "function" then
+            return CampaignClassicService:FetchActsAccess()
+        end
+    end)
+    if ok and type(res) == "table" then
+        Hub.ModeAccessCache = res
+        Hub.ModesDirty = true
+    end
+end
+
+local function rebuildModeCatalog()
+    local newCatalog = {}
+    local newById = {}
+
+    -- 1. All campaign modes dynamically from CampaignConfigs (Classic + any future mode)
+    if type(CampaignConfigsModule) == "table" then
+        local modeKeys = {}
+        for k, v in pairs(CampaignConfigsModule) do
+            if type(k) == "string" and type(v) == "table" and type(v.ArcConfigs) == "table" then
+                table.insert(modeKeys, k)
+            end
+        end
+        table.sort(modeKeys, function(a, b)
+            if a == "Classic" then return true end
+            if b == "Classic" then return false end
+            return a:lower() < b:lower()
+        end)
+
+        for _, modeKey in ipairs(modeKeys) do
+            local mTbl = CampaignConfigsModule[modeKey]
+            local maps, mapById = {}, {}
+            for arcKey, arc in pairs(mTbl.ArcConfigs) do
+                if type(arc) == "table" and type(arc.ActConfigs) == "table" then
+                    local arcId = tostring(arc.Id or arcKey)
+                    local acts, actById = {}, {}
+                    for actKey, act in pairs(arc.ActConfigs) do
+                        if type(act) == "table" then
+                            local actId = tostring(act.Id or actKey)
+                            local diffs, diffById = {}, {}
+                            if type(act.DifficultyConfigs) == "table" then
+                                for dKey, d in pairs(act.DifficultyConfigs) do
+                                    if type(d) == "table" then
+                                        local dId = tostring(d.Id or dKey)
+                                        local dEntry = {
+                                            id = dId,
+                                            name = tostring(d.Name or dId),
+                                            order = tonumber(d.LayoutOrder) or 99,
+                                        }
+                                        table.insert(diffs, dEntry)
+                                        diffById[dId] = dEntry
+                                    end
+                                end
+                                table.sort(diffs, function(a, b)
+                                    if a.order ~= b.order then return a.order < b.order end
+                                    return a.name:lower() < b.name:lower()
+                                end)
+                            end
+                            local shortName = tostring(act.Name or actId)
+                            local numOnly = shortName:match("^Act%s*(%d+)$")
+                            if numOnly then shortName = numOnly end
+                            local actEntry = {
+                                id = actId,
+                                name = tostring(act.Name or actId),
+                                shortName = shortName,
+                                order = tonumber(act.LayoutOrder) or 99,
+                                diffs = diffs,
+                                diffById = diffById,
+                            }
+                            table.insert(acts, actEntry)
+                            actById[actId] = actEntry
+                        end
+                    end
+                    table.sort(acts, function(a, b)
+                        if a.order ~= b.order then return a.order < b.order end
+                        return a.name:lower() < b.name:lower()
+                    end)
+                    local mapEntry = {
+                        id = arcId,
+                        name = tostring(arc.Name or arcId),
+                        order = tonumber(arc.SortPriority or arc.LayoutOrder) or 99,
+                        acts = acts,
+                        actById = actById,
+                        diffs = {},
+                        diffById = {},
+                    }
+                    table.insert(maps, mapEntry)
+                    mapById[arcId] = mapEntry
+                end
+            end
+            table.sort(maps, function(a, b)
+                if a.order ~= b.order then return a.order < b.order end
+                return a.name:lower() < b.name:lower()
+            end)
+
+            if #maps > 0 then
+                local mName = (type(mTbl.Name) == "string" and mTbl.Name) or modeKey
+                local modeEntry = {
+                    id = modeKey,
+                    name = mName,
+                    kind = "campaign",
+                    usesAccess = (modeKey == "Classic"),
+                    maps = maps,
+                    mapById = mapById,
+                }
+                table.insert(newCatalog, modeEntry)
+                newById[modeKey] = modeEntry
+            end
+        end
+    end
+
+    -- 2. Endurance dynamically from GenericMapConfigs + DifficultyConfigs
+    if type(GenericMapConfigsModule) == "table" then
+        local allDiffs, allDiffById = {}, {}
+        if type(DifficultyConfigsModule) == "table" then
+            for dKey, d in pairs(DifficultyConfigsModule) do
+                if type(d) == "table" then
+                    local dId = tostring(d.Id or dKey)
+                    local dEntry = {
+                        id = dId,
+                        name = tostring(d.Name or dId),
+                        order = tonumber(d.LayoutOrder) or 99,
+                    }
+                    table.insert(allDiffs, dEntry)
+                    allDiffById[dId] = dEntry
+                end
+            end
+            table.sort(allDiffs, function(a, b)
+                if a.order ~= b.order then return a.order < b.order end
+                return a.name:lower() < b.name:lower()
+            end)
+        end
+
+        local maps, mapById = {}, {}
+        for mKey, m in pairs(GenericMapConfigsModule) do
+            if type(m) == "table" then
+                local mId = tostring(m.Id or mKey)
+                local mDiffs, mDiffById = {}, {}
+                for _, d in ipairs(allDiffs) do
+                    -- Mirror PlayEnduranceMenu restriction for CameraBaseDoom
+                    if mId ~= "CameraBaseDoom" or d.id == "Hard" then
+                        table.insert(mDiffs, d)
+                        mDiffById[d.id] = d
+                    end
+                end
+                local mapEntry = {
+                    id = mId,
+                    name = tostring(m.Name or mId),
+                    order = tonumber(m.SortPriority or m.LayoutOrder) or 99,
+                    acts = {},
+                    actById = {},
+                    diffs = mDiffs,
+                    diffById = mDiffById,
+                }
+                table.insert(maps, mapEntry)
+                mapById[mId] = mapEntry
+            end
+        end
+        table.sort(maps, function(a, b)
+            if a.order ~= b.order then return a.order < b.order end
+            return a.name:lower() < b.name:lower()
+        end)
+
+        if #maps > 0 then
+            local endEntry = {
+                id = "Endurance",
+                name = "Endurance",
+                kind = "endurance",
+                usesAccess = false,
+                maps = maps,
+                mapById = mapById,
+            }
+            table.insert(newCatalog, endEntry)
+            newById.Endurance = endEntry
+        end
+    end
+
+    Hub.ModeCatalog = newCatalog
+    Hub.ModeById = newById
+    validateModeSelection(false)
+    Hub.ModesDirty = true
+    Hub.UIDirty = true
+end
+
+local function formatModeSelectionSummary()
+    local mode = Hub.ModeById[Config.ModeCategory]
+    if not mode then return "No gamemode loaded" end
+    local map = mode.mapById[Config.ModeMapId]
+    if not map then return mode.name end
+    local parts = { mode.name, map.name }
+    if #map.acts > 0 then
+        local act = map.actById[Config.ModeActId]
+        if act then
+            table.insert(parts, act.name)
+            if #act.diffs > 0 then
+                local diff = act.diffById[Config.ModeDiffId]
+                if diff then table.insert(parts, diff.name) end
+            end
+        end
+    elseif #map.diffs > 0 then
+        local diff = map.diffById[Config.ModeDiffId]
+        if diff then table.insert(parts, diff.name) end
+    end
+    return table.concat(parts, " · ")
+end
+
+local function isQueueBoxEmpty(model)
+    if model:GetAttribute("QueueBusy") == true then
+        return false
+    end
+    local sp = model:FindFirstChild("ScreenPart")
+    local gui = sp and sp:FindFirstChild("Gui")
+    if gui and gui:IsA("LayerCollector") and gui.Enabled then
+        return false
+    end
+    local zp = model:FindFirstChild("ZonePart")
+    if not zp or not zp:IsA("BasePart") then
+        return false
+    end
+    return true
+end
+
+local function findEmptyQueueBox(preferredMapId)
+    local preferredMatch = nil
+    local anyEmpty = nil
+    -- Search dynamically so lobby map reskins (e.g. DecemberCity -> future city) always work
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("Model") and d:GetAttribute("StoryArc") ~= nil and isQueueBoxEmpty(d) then
+            local arc = tostring(d:GetAttribute("StoryArc"))
+            if preferredMapId and arc == preferredMapId then
+                preferredMatch = d
+                break
+            elseif not anyEmpty then
+                anyEmpty = d
+            end
+        end
+    end
+    return preferredMatch or anyEmpty
+end
+
+local function isAnyPlayMenuOpen()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    for _, mName in ipairs({ "PlayCampaignClassicMenu", "PlayEnduranceMenu", "SelectPlayMenu" }) do
+        local m = pg:FindFirstChild(mName)
+        if m and m:IsA("ScreenGui") and m.Enabled then
+            return true
+        end
+    end
+    return false
+end
+
+local function stepIntoEmptyQueueBox(preferredMapId)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        return false, "Character not loaded"
+    end
+
+    -- Already inside a queue box with its menu open
+    if isAnyPlayMenuOpen() then
+        return true, nil
+    end
+
+    local qBox = findEmptyQueueBox(preferredMapId)
+    if not qBox then
+        return false, "No empty queue pad found"
+    end
+
+    local zp = qBox:FindFirstChild("ZonePart")
+    if not zp or not zp:IsA("BasePart") then
+        return false, "Queue ZonePart missing"
+    end
+
+    local targetPos = zp.Position + Vector3.new(0, 0.5, 0)
+    local targetCF = CFrame.new(targetPos, targetPos + Vector3.new(0, 0, -1))
+    pcall(function()
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        char:PivotTo(targetCF)
+    end)
+
+    -- Wait for server to recognize player inside queue zone & open Play menu
+    local deadline = os.clock() + 3.2
+    while os.clock() < deadline and isAlive() do
+        if isAnyPlayMenuOpen() then
+            task.wait(0.15)
+            return true, nil
+        end
+        task.wait(0.1)
+    end
+    return false, "Queue pad didn't open menu (busy or blocked)"
+end
+
+local function fireStartMode(matchType)
+    resolveDeps(0)
+    if #Hub.ModeCatalog == 0 then
+        rebuildModeCatalog()
+    end
+    if not validateModeSelection(false) then
+        setModeStatus("No valid gamemode found.", "red")
+        addLog("Mode teleport failed: empty catalog.")
+        return false
+    end
+    if not ListenForMenuInputRE and not GameQueueService then
+        setModeStatus("GameQueueService remote missing.", "red")
+        addLog("Mode teleport failed: GameQueueService missing.")
+        return false
+    end
+
+    local mode = Hub.ModeById[Config.ModeCategory]
+    local map = mode and mode.mapById[Config.ModeMapId]
+    local act = map and (#map.acts > 0) and map.actById[Config.ModeActId] or nil
+    local diff = nil
+    if act and #act.diffs > 0 then
+        diff = act.diffById[Config.ModeDiffId]
+    elseif map and #map.diffs > 0 then
+        diff = map.diffById[Config.ModeDiffId]
+    end
+
+    if not isSelectionUnlocked(mode, map, act, diff) then
+        local msg = "Locked: " .. formatModeSelectionSummary()
+        setModeStatus(msg .. " — pick an unlocked stage.", "amber")
+        addLog(msg)
+        return false
+    end
+
+    local action = (matchType == "FindGame") and "FindGame" or "PlayGame"
+    local payload
+    if mode.kind == "endurance" then
+        payload = {
+            GameLogicId = "Endurance",
+            SetupOptions = {
+                DifficultyId = diff and diff.id or "Normal",
+                GenericMapId = map.id,
+            },
+        }
+    else
+        local logicId = mode.id .. "_" .. map.id .. "_" .. (act and act.id or "Act1")
+        if diff and diff.id ~= "" then
+            logicId = logicId .. "_" .. diff.id
+        end
+        payload = {
+            GameLogicId = logicId,
+            SetupOptions = {},
+        }
+    end
+
+    -- Server requires player standing inside an empty GameQueue ZonePart before accepting ListenForMenuInput
+    local entered = false
+    local enterErr = nil
+    for attempt = 1, 2 do
+        setModeStatus("Teleporting to empty queue pad...", "amber")
+        entered, enterErr = stepIntoEmptyQueueBox(map.id)
+        if entered then
+            break
+        end
+        task.wait(0.3)
+    end
+    if not entered then
+        local eMsg = "Queue pad error: " .. tostring(enterErr)
+        setModeStatus(eMsg, "red")
+        addLog(eMsg)
+        return false
+    end
+
+    pcall(armTeleportReloadIfEnabled, false)
+    local ok, err = pcall(function()
+        if ListenForMenuInputRE and ListenForMenuInputRE:IsA("RemoteEvent") then
+            ListenForMenuInputRE:FireServer(action, payload)
+        elseif GameQueueService and GameQueueService.ListenForMenuInput then
+            GameQueueService.ListenForMenuInput:Fire(action, payload)
+        else
+            error("ListenForMenuInput missing")
+        end
+    end)
+
+    if not ok then
+        local eMsg = "Queue error: " .. tostring(err)
+        setModeStatus(eMsg, "red")
+        addLog(eMsg)
+        return false
+    end
+
+    local okMsg = string.format("Queued %s: %s", action == "FindGame" and "Global" or "Solo", formatModeSelectionSummary())
+    setModeStatus(okMsg, "green")
+    addLog(okMsg .. " (" .. tostring(payload.GameLogicId) .. ")")
+    return true
+end
+
+rebuildModeCatalog()
 
 local function formatNum(n)
     local num = math.floor(tonumber(n) or 0)
@@ -1630,7 +2200,7 @@ TabLine.BackgroundColor3 = C.Stroke
 TabLine.BorderSizePixel = 0
 TabLine.Parent = TabBar
 
-local TabNames = { "Summon", "Crates", "Traits", "Configs" }
+local TabNames = { "Summon", "Crates", "Traits", "Modes", "Configs" }
 local TabButtons, TabUnderlines = {}, {}
 
 local Body = Instance.new("Frame")
@@ -1657,7 +2227,7 @@ for i, name in ipairs(TabNames) do
     btn.Position = UDim2.new((i - 1) * w, 0, 0, 0)
     btn.BackgroundTransparency = 1
     btn.Font = Enum.Font.GothamSemibold
-    btn.TextSize = 12
+    btn.TextSize = 11
     btn.TextColor3 = C.Muted
     btn.Text = name
     btn.Parent = TabBar
@@ -2799,7 +3369,437 @@ local function refreshTraitsListUI()
     end
 end
 
--- ==================== TAB 4: CONFIGS & LOGS ====================
+-- ==================== TAB 4: GAMEMODES & AUTO TP ====================
+local ModesPage = UI.Pages.Modes
+
+local AutoTPCard = createCard(ModesPage, "Auto Teleport")
+local AutoTPCheck = addCheckRow(AutoTPCard, "Auto TP on Lobby Join", Config.AutoTP, function(state)
+    Config.AutoTP = (state == true)
+    saveConfig()
+    if Config.AutoTP then
+        Hub.ModeTPFired = false
+        Hub.ModeTPArmed = true
+        Hub.ModeTPDeadline = os.clock() + Config.AutoTPDelay
+        setModeStatus(string.format("Auto TP in %ds → %s", Config.AutoTPDelay, formatModeSelectionSummary()), "amber")
+        addLog(string.format("Auto TP -> ON (%ds delay)", Config.AutoTPDelay))
+    else
+        Hub.ModeTPArmed = false
+        Hub.ModeTPDeadline = 0
+        setModeStatus("Auto TP disabled.", "sub")
+        addLog("Auto TP -> OFF")
+    end
+end, C.Green)
+Hub.UIControls.AutoTPCheck = AutoTPCheck
+
+local MatchTypeRow = Instance.new("Frame")
+MatchTypeRow.Size = UDim2.new(1, 0, 0, 28)
+MatchTypeRow.BackgroundColor3 = C.Row
+MatchTypeRow.Parent = AutoTPCard
+addCorner(MatchTypeRow, 6)
+addStroke(MatchTypeRow, C.Stroke, 1)
+
+local MatchTypeLbl = Instance.new("TextLabel")
+MatchTypeLbl.Size = UDim2.new(0.45, -6, 1, 0)
+MatchTypeLbl.Position = UDim2.fromOffset(10, 0)
+MatchTypeLbl.BackgroundTransparency = 1
+MatchTypeLbl.Font = Enum.Font.GothamMedium
+MatchTypeLbl.TextSize = 11
+MatchTypeLbl.TextColor3 = C.Text
+MatchTypeLbl.TextXAlignment = Enum.TextXAlignment.Left
+MatchTypeLbl.Text = "Queue Type"
+MatchTypeLbl.Parent = MatchTypeRow
+
+local MatchTypeBtn = Instance.new("TextButton")
+MatchTypeBtn.Size = UDim2.new(0.55, -10, 0, 20)
+MatchTypeBtn.Position = UDim2.new(0.45, 2, 0.5, -10)
+MatchTypeBtn.BackgroundColor3 = C.Bg
+MatchTypeBtn.Font = Enum.Font.GothamBold
+MatchTypeBtn.TextSize = 10
+MatchTypeBtn.TextColor3 = C.Accent
+MatchTypeBtn.Text = (Config.ModeMatchType == "FindGame") and "Find Global" or "Play Game (Solo)"
+MatchTypeBtn.Parent = MatchTypeRow
+addCorner(MatchTypeBtn, 4)
+addStroke(MatchTypeBtn, C.Stroke, 1)
+trackConn(MatchTypeBtn.MouseButton1Click:Connect(function()
+    Config.ModeMatchType = (Config.ModeMatchType == "PlayGame") and "FindGame" or "PlayGame"
+    MatchTypeBtn.Text = (Config.ModeMatchType == "FindGame") and "Find Global" or "Play Game (Solo)"
+    saveConfig()
+    addLog("Queue Type -> " .. MatchTypeBtn.Text)
+end))
+
+local TPDelayRow = Instance.new("Frame")
+TPDelayRow.Size = UDim2.new(1, 0, 0, 28)
+TPDelayRow.BackgroundColor3 = C.Row
+TPDelayRow.Parent = AutoTPCard
+addCorner(TPDelayRow, 6)
+addStroke(TPDelayRow, C.Stroke, 1)
+
+local TPDelayLbl = Instance.new("TextLabel")
+TPDelayLbl.Size = UDim2.new(0.58, -8, 1, 0)
+TPDelayLbl.Position = UDim2.fromOffset(10, 0)
+TPDelayLbl.BackgroundTransparency = 1
+TPDelayLbl.Font = Enum.Font.GothamMedium
+TPDelayLbl.TextSize = 11
+TPDelayLbl.TextColor3 = C.Text
+TPDelayLbl.TextXAlignment = Enum.TextXAlignment.Left
+TPDelayLbl.Text = "Wait Before TP (sec)"
+TPDelayLbl.Parent = TPDelayRow
+
+local TPDelayBox = Instance.new("TextBox")
+TPDelayBox.Size = UDim2.new(0.42, -8, 0, 20)
+TPDelayBox.Position = UDim2.new(0.58, 2, 0.5, -10)
+TPDelayBox.BackgroundColor3 = C.Bg
+TPDelayBox.Font = Enum.Font.GothamBold
+TPDelayBox.TextSize = 11
+TPDelayBox.TextColor3 = C.Accent
+TPDelayBox.ClearTextOnFocus = false
+TPDelayBox.Text = tostring(Config.AutoTPDelay)
+TPDelayBox.Parent = TPDelayRow
+addCorner(TPDelayBox, 4)
+addStroke(TPDelayBox, C.Stroke, 1)
+trackConn(TPDelayBox.FocusLost:Connect(function()
+    local parsed = tonumber(TPDelayBox.Text)
+    if parsed then
+        Config.AutoTPDelay = math.clamp(math.floor(parsed + 0.5), 1, 120)
+        saveConfig()
+        if Hub.ModeTPArmed and Config.AutoTP and not Hub.ModeTPFired then
+            Hub.ModeTPDeadline = os.clock() + Config.AutoTPDelay
+        end
+    end
+    TPDelayBox.Text = tostring(Config.AutoTPDelay)
+end))
+
+local ModeSummaryLbl = Instance.new("TextLabel")
+ModeSummaryLbl.Size = UDim2.new(1, 0, 0, 16)
+ModeSummaryLbl.BackgroundTransparency = 1
+ModeSummaryLbl.Font = Enum.Font.GothamBold
+ModeSummaryLbl.TextSize = 11
+ModeSummaryLbl.TextColor3 = C.Text
+ModeSummaryLbl.TextXAlignment = Enum.TextXAlignment.Left
+ModeSummaryLbl.TextTruncate = Enum.TextTruncate.AtEnd
+ModeSummaryLbl.Text = formatModeSelectionSummary()
+ModeSummaryLbl.Parent = AutoTPCard
+
+local ModeStatusLbl = Instance.new("TextLabel")
+ModeStatusLbl.Size = UDim2.new(1, 0, 0, 15)
+ModeStatusLbl.BackgroundTransparency = 1
+ModeStatusLbl.Font = Enum.Font.Gotham
+ModeStatusLbl.TextSize = 10
+ModeStatusLbl.TextColor3 = C.Sub
+ModeStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+ModeStatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+ModeStatusLbl.Text = Hub.ModeStatusMsg
+ModeStatusLbl.Parent = AutoTPCard
+
+local TPBtnRow = Instance.new("Frame")
+TPBtnRow.Size = UDim2.new(1, 0, 0, 30)
+TPBtnRow.BackgroundTransparency = 1
+TPBtnRow.Parent = AutoTPCard
+
+local PlayModeNowBtn = Instance.new("TextButton")
+PlayModeNowBtn.Size = UDim2.new(0.56, -3, 1, 0)
+PlayModeNowBtn.BackgroundColor3 = Color3.fromRGB(28, 108, 74)
+PlayModeNowBtn.Font = Enum.Font.GothamBold
+PlayModeNowBtn.TextSize = 11
+PlayModeNowBtn.TextColor3 = Color3.new(1, 1, 1)
+PlayModeNowBtn.Text = "Play Now"
+PlayModeNowBtn.Parent = TPBtnRow
+addCorner(PlayModeNowBtn, 6)
+addStroke(PlayModeNowBtn, C.Green, 1)
+trackConn(PlayModeNowBtn.MouseButton1Click:Connect(function()
+    Hub.ModeTPArmed = false
+    Hub.ModePlayNowReq = true
+    setModeStatus("Starting " .. formatModeSelectionSummary() .. "...", "amber")
+end))
+
+local CancelTPBtn = Instance.new("TextButton")
+CancelTPBtn.Size = UDim2.new(0.44, -3, 1, 0)
+CancelTPBtn.Position = UDim2.new(0.56, 3, 0, 0)
+CancelTPBtn.BackgroundColor3 = Color3.fromRGB(58, 28, 34)
+CancelTPBtn.Font = Enum.Font.GothamBold
+CancelTPBtn.TextSize = 11
+CancelTPBtn.TextColor3 = Color3.fromRGB(252, 185, 185)
+CancelTPBtn.Text = "Cancel TP"
+CancelTPBtn.Parent = TPBtnRow
+addCorner(CancelTPBtn, 6)
+addStroke(CancelTPBtn, Color3.fromRGB(130, 52, 58), 1)
+trackConn(CancelTPBtn.MouseButton1Click:Connect(function()
+    Hub.ModeCancelTP = true
+end))
+
+-- Gamemode Picker Card
+local ModeCatCard = createCard(ModesPage, "Gamemode")
+local ModeCatRow = Instance.new("Frame")
+ModeCatRow.Size = UDim2.new(1, 0, 0, 28)
+ModeCatRow.BackgroundTransparency = 1
+ModeCatRow.Parent = ModeCatCard
+local ModeCatLay = Instance.new("UIListLayout")
+ModeCatLay.FillDirection = Enum.FillDirection.Horizontal
+ModeCatLay.Padding = UDim.new(0, 5)
+ModeCatLay.Parent = ModeCatRow
+
+-- Map Picker Card
+local ModeMapCard = createCard(ModesPage, "Map")
+local ModeMapTop = Instance.new("Frame")
+ModeMapTop.Size = UDim2.new(1, 0, 0, 22)
+ModeMapTop.BackgroundTransparency = 1
+ModeMapTop.Parent = ModeMapCard
+local ModeMapHint = Instance.new("TextLabel")
+ModeMapHint.Size = UDim2.new(1, -68, 1, 0)
+ModeMapHint.BackgroundTransparency = 1
+ModeMapHint.Font = Enum.Font.Gotham
+ModeMapHint.TextSize = 10
+ModeMapHint.TextColor3 = C.Sub
+ModeMapHint.TextXAlignment = Enum.TextXAlignment.Left
+ModeMapHint.Text = "Auto-updates when maps change"
+ModeMapHint.Parent = ModeMapTop
+local ModeRefreshBtn = Instance.new("TextButton")
+ModeRefreshBtn.Size = UDim2.fromOffset(62, 22)
+ModeRefreshBtn.Position = UDim2.new(1, -62, 0, 0)
+ModeRefreshBtn.BackgroundColor3 = C.Row
+ModeRefreshBtn.Font = Enum.Font.GothamBold
+ModeRefreshBtn.TextSize = 10
+ModeRefreshBtn.TextColor3 = C.Text
+ModeRefreshBtn.Text = "Refresh"
+ModeRefreshBtn.Parent = ModeMapTop
+addCorner(ModeRefreshBtn, 5)
+addStroke(ModeRefreshBtn, C.Stroke, 1)
+trackConn(ModeRefreshBtn.MouseButton1Click:Connect(function()
+    Hub.ModeRefreshReq = true
+    setModeStatus("Refreshing gamemodes & unlocks...", "sub")
+end))
+
+local ModeMapsScroll = Instance.new("ScrollingFrame")
+ModeMapsScroll.Size = UDim2.new(1, 0, 0, 128)
+ModeMapsScroll.BackgroundColor3 = C.Bg
+ModeMapsScroll.BorderSizePixel = 0
+ModeMapsScroll.ScrollBarThickness = 4
+ModeMapsScroll.ScrollBarImageColor3 = C.Accent
+ModeMapsScroll.CanvasSize = UDim2.fromOffset(0, 0)
+ModeMapsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ModeMapsScroll.Parent = ModeMapCard
+addCorner(ModeMapsScroll, 6)
+addStroke(ModeMapsScroll, C.Stroke, 1)
+local mmPad = Instance.new("UIPadding")
+mmPad.PaddingTop, mmPad.PaddingBottom, mmPad.PaddingLeft, mmPad.PaddingRight = UDim.new(0, 4), UDim.new(0, 4), UDim.new(0, 4), UDim.new(0, 6)
+mmPad.Parent = ModeMapsScroll
+local mmLay = Instance.new("UIListLayout")
+mmLay.Padding = UDim.new(0, 3)
+mmLay.SortOrder = Enum.SortOrder.LayoutOrder
+mmLay.Parent = ModeMapsScroll
+
+-- Stage & Difficulty Picker Card
+local ModeStageCard = createCard(ModesPage, "Stage & Difficulty")
+local StageLbl = Instance.new("TextLabel")
+StageLbl.Size = UDim2.new(1, 0, 0, 13)
+StageLbl.BackgroundTransparency = 1
+StageLbl.Font = Enum.Font.GothamBold
+StageLbl.TextSize = 9
+StageLbl.TextColor3 = C.Muted
+StageLbl.TextXAlignment = Enum.TextXAlignment.Left
+StageLbl.Text = "STAGE / ACT"
+StageLbl.Parent = ModeStageCard
+
+local ActsWrap = Instance.new("Frame")
+ActsWrap.Size = UDim2.new(1, 0, 0, 0)
+ActsWrap.AutomaticSize = Enum.AutomaticSize.Y
+ActsWrap.BackgroundTransparency = 1
+ActsWrap.Parent = ModeStageCard
+local ActsGrid = Instance.new("UIGridLayout")
+ActsGrid.CellSize = UDim2.new(0, 52, 0, 26)
+ActsGrid.CellPadding = UDim2.fromOffset(4, 4)
+ActsGrid.SortOrder = Enum.SortOrder.LayoutOrder
+ActsGrid.Parent = ActsWrap
+
+local DiffLbl = Instance.new("TextLabel")
+DiffLbl.Size = UDim2.new(1, 0, 0, 13)
+DiffLbl.BackgroundTransparency = 1
+DiffLbl.Font = Enum.Font.GothamBold
+DiffLbl.TextSize = 9
+DiffLbl.TextColor3 = C.Muted
+DiffLbl.TextXAlignment = Enum.TextXAlignment.Left
+DiffLbl.Text = "DIFFICULTY"
+DiffLbl.Parent = ModeStageCard
+
+local DiffRow = Instance.new("Frame")
+DiffRow.Size = UDim2.new(1, 0, 0, 28)
+DiffRow.BackgroundTransparency = 1
+DiffRow.Parent = ModeStageCard
+local DiffLay = Instance.new("UIListLayout")
+DiffLay.FillDirection = Enum.FillDirection.Horizontal
+DiffLay.Padding = UDim.new(0, 5)
+DiffLay.Parent = DiffRow
+
+local function refreshModesUI()
+    for _, ch in ipairs(ModeCatRow:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    for _, ch in ipairs(ModeMapsScroll:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    for _, ch in ipairs(ActsWrap:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    for _, ch in ipairs(DiffRow:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+
+    if #Hub.ModeCatalog == 0 then
+        local e = Instance.new("TextLabel")
+        e.Size = UDim2.new(1, 0, 0, 24)
+        e.BackgroundTransparency = 1
+        e.Font = Enum.Font.Gotham
+        e.TextSize = 11
+        e.TextColor3 = C.Muted
+        e.Text = "Loading gamemodes..."
+        e.Parent = ModeMapsScroll
+        return
+    end
+
+    -- 1. Gamemode buttons
+    local mCount = #Hub.ModeCatalog
+    for i, m in ipairs(Hub.ModeCatalog) do
+        local isSel = (m.id == Config.ModeCategory)
+        local b = Instance.new("TextButton")
+        b.LayoutOrder = i
+        b.Size = UDim2.new(1 / math.max(1, mCount), -3, 1, 0)
+        b.BackgroundColor3 = isSel and Color3.fromRGB(28, 62, 104) or C.Row
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 11
+        b.TextColor3 = isSel and Color3.new(1, 1, 1) or C.Sub
+        b.Text = m.name
+        b.Parent = ModeCatRow
+        addCorner(b, 6)
+        addStroke(b, isSel and C.Accent or C.Stroke, isSel and 1.5 or 1)
+        trackConn(b.MouseButton1Click:Connect(function()
+            Config.ModeCategory = m.id
+            validateModeSelection(true)
+            saveConfig()
+            Hub.ModesDirty = true
+            setModeStatus("Selected " .. formatModeSelectionSummary(), "sub")
+        end))
+    end
+
+    local mode = Hub.ModeById[Config.ModeCategory] or Hub.ModeCatalog[1]
+    if not mode then return end
+
+    -- 2. Map buttons
+    for i, mp in ipairs(mode.maps) do
+        local isSel = (mp.id == Config.ModeMapId)
+        local unlocked = isSelectionUnlocked(mode, mp, nil, nil)
+        local row = Instance.new("TextButton")
+        row.LayoutOrder = i
+        row.Size = UDim2.new(1, -4, 0, 28)
+        row.BackgroundColor3 = isSel and Color3.fromRGB(28, 52, 92) or C.Row
+        row.Text = ""
+        row.AutoButtonColor = false
+        row.Parent = ModeMapsScroll
+        addCorner(row, 5)
+        addStroke(row, isSel and C.Accent or C.Stroke, 1)
+
+        local nm = Instance.new("TextLabel")
+        nm.Size = UDim2.new(1, -56, 1, 0)
+        nm.Position = UDim2.fromOffset(8, 0)
+        nm.BackgroundTransparency = 1
+        nm.Font = Enum.Font.GothamMedium
+        nm.TextSize = 11
+        nm.TextColor3 = unlocked and (isSel and Color3.new(1, 1, 1) or C.Text) or C.Muted
+        nm.TextXAlignment = Enum.TextXAlignment.Left
+        nm.TextTruncate = Enum.TextTruncate.AtEnd
+        nm.Text = mp.name
+        nm.Parent = row
+
+        local tag = Instance.new("TextLabel")
+        tag.Size = UDim2.fromOffset(44, 18)
+        tag.Position = UDim2.new(1, -48, 0.5, -9)
+        tag.BackgroundColor3 = isSel and C.Accent or C.Bg
+        tag.Font = Enum.Font.GothamBold
+        tag.TextSize = 9
+        tag.TextColor3 = isSel and Color3.new(1, 1, 1) or (unlocked and C.Green or C.Muted)
+        tag.Text = isSel and "PICK" or (unlocked and "OPEN" or "LOCK")
+        tag.Parent = row
+        addCorner(tag, 4)
+
+        trackConn(row.MouseButton1Click:Connect(function()
+            Config.ModeMapId = mp.id
+            validateModeSelection(true)
+            saveConfig()
+            Hub.ModesDirty = true
+            setModeStatus("Selected " .. formatModeSelectionSummary(), unlocked and "sub" or "amber")
+        end))
+    end
+
+    local map = mode.mapById[Config.ModeMapId] or mode.maps[1]
+    if not map then return end
+
+    -- 3. Stage / Act buttons (hidden for Endurance)
+    local hasActs = (#map.acts > 0)
+    StageLbl.Visible = hasActs
+    ActsWrap.Visible = hasActs
+    if hasActs then
+        for i, act in ipairs(map.acts) do
+            local isSel = (act.id == Config.ModeActId)
+            local unlocked = isSelectionUnlocked(mode, map, act, nil)
+            local ab = Instance.new("TextButton")
+            ab.LayoutOrder = i
+            ab.BackgroundColor3 = isSel and Color3.fromRGB(28, 62, 104) or C.Row
+            ab.Font = Enum.Font.GothamBold
+            ab.TextSize = 10
+            ab.TextColor3 = unlocked and (isSel and Color3.new(1, 1, 1) or C.Text) or C.Muted
+            ab.Text = act.shortName
+            ab.Parent = ActsWrap
+            addCorner(ab, 5)
+            addStroke(ab, isSel and C.Accent or C.Stroke, isSel and 1.5 or 1)
+            trackConn(ab.MouseButton1Click:Connect(function()
+                Config.ModeActId = act.id
+                validateModeSelection(true)
+                saveConfig()
+                Hub.ModesDirty = true
+                setModeStatus("Selected " .. formatModeSelectionSummary(), unlocked and "sub" or "amber")
+            end))
+        end
+    end
+
+    -- 4. Difficulty buttons (hidden for Endless)
+    local act = hasActs and (map.actById[Config.ModeActId] or map.acts[1]) or nil
+    local diffs = (act and act.diffs) or map.diffs or {}
+    local hasDiffs = (#diffs > 0)
+    DiffLbl.Visible = hasDiffs
+    DiffRow.Visible = hasDiffs
+    if hasDiffs then
+        local dCol = {
+            Normal = C.Green,
+            Hard = C.Amber,
+            Brutal = C.Red,
+        }
+        for i, df in ipairs(diffs) do
+            local isSel = (df.id == Config.ModeDiffId)
+            local unlocked = isSelectionUnlocked(mode, map, act, df)
+            local acc = dCol[df.id] or C.Accent
+            local db = Instance.new("TextButton")
+            db.LayoutOrder = i
+            db.Size = UDim2.new(1 / math.max(1, #diffs), -3, 1, 0)
+            db.BackgroundColor3 = isSel and acc or C.Row
+            db.Font = Enum.Font.GothamBold
+            db.TextSize = 11
+            db.TextColor3 = isSel and Color3.new(1, 1, 1) or (unlocked and C.Text or C.Muted)
+            db.Text = unlocked and df.name or (df.name .. " [L]")
+            db.Parent = DiffRow
+            addCorner(db, 6)
+            addStroke(db, isSel and acc or C.Stroke, isSel and 1.5 or 1)
+            trackConn(db.MouseButton1Click:Connect(function()
+                Config.ModeDiffId = df.id
+                saveConfig()
+                Hub.ModesDirty = true
+                setModeStatus("Selected " .. formatModeSelectionSummary(), unlocked and "sub" or "amber")
+            end))
+        end
+    end
+
+    ModeSummaryLbl.Text = formatModeSelectionSummary()
+end
+
+-- ==================== TAB 5: CONFIGS & LOGS ====================
 local ConfigsPage = UI.Pages.Configs
 
 local AcctCard = createCard(ConfigsPage, "Account")
@@ -3006,6 +4006,17 @@ function UI.RefreshAll()
         AutoRollStroke.Color = Hub.AutoRollingTraits and C.Green or C.Stroke
     end
 
+    -- Modes tab live countdown & status
+    if ModeStatusLbl then
+        local colMap = { green = C.Green, amber = C.Amber, red = C.Red, sub = C.Sub }
+        ModeSummaryLbl.Text = formatModeSelectionSummary()
+        ModeStatusLbl.Text = Hub.ModeStatusMsg
+        ModeStatusLbl.TextColor3 = colMap[Hub.ModeStatusCol] or C.Sub
+        MatchTypeBtn.Text = (Config.ModeMatchType == "FindGame") and "Find Global" or "Play Game (Solo)"
+        CancelTPBtn.Visible = true
+        CancelTPBtn.Text = (Hub.ModeTPArmed and Config.AutoTP and not Hub.ModeTPFired) and "Cancel TP" or "Cancel"
+    end
+
     LogBox.Text = table.concat(Hub.Logs, "\n")
     if #Hub.Logs > 0 then
         FooterLabel.Text = Hub.Logs[#Hub.Logs]
@@ -3025,6 +4036,11 @@ end
 function UI.RefreshTraitUnits()
     if not isAlive() then return end
     refreshTraitUnitsUI()
+end
+
+function UI.RefreshModes()
+    if not isAlive() then return end
+    refreshModesUI()
 end
 
 switchTab("Summon")
@@ -3118,6 +4134,10 @@ spawnTracked(function()
             Hub.TraitUnitsDirty = false
             pcall(UI.RefreshTraitUnits)
         end
+        if Hub.ModesDirty then
+            Hub.ModesDirty = false
+            pcall(UI.RefreshModes)
+        end
         if Hub.UIDirty then
             Hub.UIDirty = false
             pcall(UI.RefreshAll)
@@ -3133,14 +4153,25 @@ spawnTracked(function()
     pcall(resolveDeps, 0)
     pcall(bindTraitReceivedEvent)
     if #Hub.TraitCatalog == 0 then pcall(rebuildTraitCatalog) end
+    if #Hub.ModeCatalog == 0 then pcall(rebuildModeCatalog) end
+    pcall(refreshModeAccessCache)
     pcall(refreshCurrencyCache)
     pcall(refreshTraitUnitsCache, true)
     local entry = Hub.CrateByKey[Config.SelectedCrate]
-    addLog(string.format("Ready (%s | %d crates | %d traits | Selected: %s)", ACCOUNT_NAME, #Hub.CrateCatalog, #Hub.TraitCatalog, entry and entry.name or Config.SelectedCrate))
+    addLog(string.format("Ready (%s | %d crates | %d traits | %d modes | Selected: %s)", ACCOUNT_NAME, #Hub.CrateCatalog, #Hub.TraitCatalog, #Hub.ModeCatalog, entry and entry.name or Config.SelectedCrate))
     Hub.CratesDirty = true
     Hub.TraitsDirty = true
     Hub.TraitUnitsDirty = true
+    Hub.ModesDirty = true
     Hub.UIDirty = true
+
+    if Config.AutoTP then
+        Hub.ModeTPFired = false
+        Hub.ModeTPArmed = true
+        Hub.ModeTPDeadline = os.clock() + Config.AutoTPDelay
+        setModeStatus(string.format("Auto TP in %ds → %s", Config.AutoTPDelay, formatModeSelectionSummary()), "amber")
+        addLog(string.format("Auto TP armed (%ds) → %s", Config.AutoTPDelay, formatModeSelectionSummary()))
+    end
 
     pcall(function()
         StarterGui:SetCore("SendNotification", {
@@ -3153,6 +4184,8 @@ spawnTracked(function()
     local lastAfk = os.clock()
     local lastFpsKeep = os.clock()
     local lastCache = os.clock()
+    local lastModeSync = os.clock()
+    local lastCountdownLog = -1
 
     while isAlive() do
         if (os.clock() - lastCache) >= 0.6 then
@@ -3160,8 +4193,58 @@ spawnTracked(function()
             pcall(resolveDeps, 0)
             pcall(bindTraitReceivedEvent)
             if #Hub.TraitCatalog == 0 then pcall(rebuildTraitCatalog) end
+            if #Hub.ModeCatalog == 0 then pcall(rebuildModeCatalog) end
             pcall(refreshCurrencyCache)
             pcall(refreshTraitUnitsCache, false)
+        end
+
+        if (os.clock() - lastModeSync) >= 30 then
+            lastModeSync = os.clock()
+            pcall(rebuildModeCatalog)
+            pcall(refreshModeAccessCache)
+        end
+
+        if Hub.ModeRefreshReq then
+            Hub.ModeRefreshReq = false
+            pcall(rebuildModeCatalog)
+            pcall(refreshModeAccessCache)
+            setModeStatus(string.format("Refreshed %d mode(s) · %s", #Hub.ModeCatalog, formatModeSelectionSummary()), "sub")
+            addLog("Refreshed gamemodes & stage unlocks.")
+        end
+
+        if Hub.ModeCancelTP then
+            Hub.ModeCancelTP = false
+            Hub.ModeTPArmed = false
+            Hub.ModeTPDeadline = 0
+            Config.AutoTP = false
+            saveConfig()
+            if Hub.UIControls.AutoTPCheck and Hub.UIControls.AutoTPCheck.SetState then
+                Hub.UIControls.AutoTPCheck.SetState(false)
+            end
+            setModeStatus("Auto TP cancelled.", "sub")
+            addLog("Auto TP cancelled.")
+        end
+
+        if Hub.ModePlayNowReq then
+            Hub.ModePlayNowReq = false
+            Hub.ModeTPArmed = false
+            Hub.ModeTPFired = true
+            pcall(fireStartMode, Config.ModeMatchType)
+        end
+
+        if Hub.ModeTPArmed and Config.AutoTP and not Hub.ModeTPFired then
+            local rem = math.ceil(Hub.ModeTPDeadline - os.clock())
+            if rem > 0 then
+                if rem ~= lastCountdownLog then
+                    lastCountdownLog = rem
+                    setModeStatus(string.format("Auto TP in %ds → %s", rem, formatModeSelectionSummary()), "amber")
+                end
+            else
+                Hub.ModeTPArmed = false
+                Hub.ModeTPFired = true
+                lastCountdownLog = -1
+                pcall(fireStartMode, Config.ModeMatchType)
+            end
         end
 
         if Hub.ForceUnitRefresh then
