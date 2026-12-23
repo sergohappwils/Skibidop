@@ -443,6 +443,7 @@ local AFK_MODES = {
 local Config = {
     TimingMode = "Cash / Timing Sell",
     AutoPlayMacro = false,
+    AppendOnRecord = false,
     AllowNearbyFallback = false,
     SkipMissingUnits = false,
     AutoReplay = true,
@@ -466,7 +467,7 @@ local function loadConfig()
     if type(s.TimingMode) == "string" and table.find(TIMING_MODES, s.TimingMode) then
         Config.TimingMode = s.TimingMode
     end
-    for _, k in ipairs({ "AutoPlayMacro", "AllowNearbyFallback", "SkipMissingUnits", "AutoReplay", "AutoSkipWaves", "AutoAbilities", "SkipPositionalAbilities", "AntiAFK" }) do
+    for _, k in ipairs({ "AutoPlayMacro", "AppendOnRecord", "AllowNearbyFallback", "SkipMissingUnits", "AutoReplay", "AutoSkipWaves", "AutoAbilities", "SkipPositionalAbilities", "AntiAFK" }) do
         if type(s[k]) == "boolean" then Config[k] = s[k] end
     end
     if type(s.EndAction) == "string" and table.find(END_ACTIONS, s.EndAction) then
@@ -2511,21 +2512,39 @@ trackConn(RecBtn.MouseButton1Click:Connect(function()
     if Hub.Playing then stopPlayback("Switched to Record") end
     Hub.Recording = not Hub.Recording
     if Hub.Recording then
-        if #Hub.MacroSteps == 0 then
+        if not Config.AppendOnRecord then
+            table.clear(Hub.MacroSteps)
             table.clear(Hub.UIDToStepId)
             table.clear(Hub.StepIdToUID)
             table.clear(Hub.StepIdToLevel)
             table.clear(Hub.StepIdToUnitName)
+            table.clear(Hub.SkippedSteps)
             Hub.NextUnitId = 1
             Hub.MatchStartTime = os.clock()
-            addLog("Recording new macro (from #1)")
+            Hub.LoadedMacroName = "unsaved"
+            Hub.MacroDirty = false
+            Hub.SaveStatusMsg = ""
+            Hub.PendingNameBoxText = ""
+            Hub.StepsDirty = true
+            Hub.FilesDirty = true
+            addLog("Recording fresh macro (old steps cleared — from #1)")
         else
-            Hub.NextUnitId = computeNextUnitId(Hub.MacroSteps)
-            if not Hub.MatchStartTime then Hub.MatchStartTime = os.clock() end
-            addLog(string.format("Recording appended onto '%s' (next #%d) — use Clear/New for fresh macro", Hub.LoadedMacroName, Hub.NextUnitId))
+            if #Hub.MacroSteps == 0 then
+                table.clear(Hub.UIDToStepId)
+                table.clear(Hub.StepIdToUID)
+                table.clear(Hub.StepIdToLevel)
+                table.clear(Hub.StepIdToUnitName)
+                Hub.NextUnitId = 1
+                Hub.MatchStartTime = os.clock()
+                addLog("Recording new macro (from #1)")
+            else
+                Hub.NextUnitId = computeNextUnitId(Hub.MacroSteps)
+                if not Hub.MatchStartTime then Hub.MatchStartTime = os.clock() end
+                addLog(string.format("Recording appended onto '%s' (next #%d)", Hub.LoadedMacroName, Hub.NextUnitId))
+            end
         end
     else
-        addLog("Recording stopped (" .. tostring(#Hub.MacroSteps) .. " steps)")
+        addLog("Recording stopped (" .. tostring(#Hub.MacroSteps) .. " steps) — go to Configs to Save")
     end
     Hub.UIDirty = true
 end))
@@ -2549,6 +2568,10 @@ end, C.Accent)
 addCheckRow(MOpts, "Nearby Fallback", Config.AllowNearbyFallback, function(s)
     Config.AllowNearbyFallback = s; saveConfig()
 end, C.Amber)
+addCheckRow(MOpts, "Append on Record", Config.AppendOnRecord, function(s)
+    Config.AppendOnRecord = (s == true); saveConfig()
+    addLog("Append on Record -> " .. (Config.AppendOnRecord and "ON" or "OFF"))
+end, C.Sub)
 
 local UActions = createCard(MacroPage, "Quick Units")
 local QRow = Instance.new("Frame")
