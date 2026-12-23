@@ -1609,11 +1609,23 @@ local function getNormalQueueFrame()
         return nil
     end
     local fr = ws:FindFirstChild("Frame")
-    local nq = fr and fr:FindFirstChild("NormalQueue")
-    if nq and nq:IsA("GuiObject") and nq.Visible then
-        return nq
+    if not fr or not fr:IsA("GuiObject") or not fr.Visible then
+        return nil
     end
-    return nil
+    local nq = fr:FindFirstChild("NormalQueue")
+    if not nq or not nq:IsA("GuiObject") or not nq.Visible then
+        return nil
+    end
+    -- The game hides NormalQueue by sliding Frame OFF-SCREEN (Y.Scale ~ 2.0, AbsPos.Y > ViewportY)
+    local cam = workspace.CurrentCamera
+    local vpY = (cam and cam.ViewportSize.Y) or 720
+    if fr.Position.Y.Scale >= 1.15 then
+        return nil
+    end
+    if nq.AbsolutePosition.Y >= (vpY - 20) or (nq.AbsolutePosition.Y + nq.AbsoluteSize.Y) <= 20 then
+        return nil
+    end
+    return nq
 end
 
 local function isInNormalQueue()
@@ -1624,6 +1636,10 @@ local function clickNormalQueueStart()
     local nq = getNormalQueueFrame()
     if not nq then
         return false
+    end
+    local tm = nq:FindFirstChild("Timer")
+    if tm and tm:IsA("TextLabel") and tm.Text:lower():find("teleporting") then
+        return true -- Already teleporting!
     end
     local sq = nq:FindFirstChild("StartQueue")
     local btn = sq and (sq:FindFirstChild("ClickContainer") or sq:FindFirstChildWhichIsA("GuiButton", true))
