@@ -470,6 +470,8 @@ local Hub = {
     ModeTPDeadline = 0,
     ModeTPArmed = false,
     ModeTPFired = false,
+    ModeQueuedCheckAt = 0,
+    ModeBadPads = {},
     ModeStatusMsg = "Pick gamemode, map, stage & difficulty",
     ModeStatusCol = "sub",
     CurrencyCache = {},
@@ -510,6 +512,7 @@ local Config = {
     SelectedCrate = "Rookie",
     OpenAmount = 1,
     AutoSummon = false,
+    SaveAutoSummon = false,
     FallbackLower = false,
     SummonDelay = 0.1,
     ShowOffSale = false,
@@ -542,10 +545,14 @@ local function loadConfig()
     if type(s.OpenAmount) == "number" and table.find(OPEN_AMOUNTS, s.OpenAmount) then
         Config.OpenAmount = s.OpenAmount
     end
-    for _, k in ipairs({ "AutoSummon", "FallbackLower", "ShowOffSale", "AutoDismissPopup", "AntiAFK" }) do
+    for _, k in ipairs({ "AutoSummon", "SaveAutoSummon", "FallbackLower", "ShowOffSale", "AutoDismissPopup", "AntiAFK" }) do
         if type(s[k]) == "boolean" then
             Config[k] = s[k]
         end
+    end
+    -- If SaveAutoSummon is disabled, always start Auto Summon OFF on lobby join
+    if Config.SaveAutoSummon ~= true then
+        Config.AutoSummon = false
     end
     if type(s.SummonDelay) == "number" then
         Config.SummonDelay = math.clamp(math.floor(s.SummonDelay * 1000 + 0.5) / 1000, 0.0, 60.0)
@@ -1523,22 +1530,37 @@ local function isQueueBoxEmpty(model)
     return true
 end
 
-local function findEmptyQueueBox(preferredMapId)
-    local preferredMatch = nil
-    local anyEmpty = nil
+local function collectEmptyQueueBoxes(preferredMapId, badPads)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local myPos = hrp and hrp.Position or Vector3.zero
+    local list = {}
+
     -- Search dynamically so lobby map reskins (e.g. DecemberCity -> future city) always work
     for _, d in ipairs(workspace:GetDescendants()) do
         if d:IsA("Model") and d:GetAttribute("StoryArc") ~= nil and isQueueBoxEmpty(d) then
-            local arc = tostring(d:GetAttribute("StoryArc"))
-            if preferredMapId and arc == preferredMapId then
-                preferredMatch = d
-                break
-            elseif not anyEmpty then
-                anyEmpty = d
+            if not (badPads and badPads[d]) then
+                local zp = d:FindFirstChild("ZonePart")
+                local arc = tostring(d:GetAttribute("StoryArc"))
+                local isPref = (preferredMapId and arc == preferredMapId) and 1 or 0
+                local distSq = (zp and (zp.Position - myPos).Magnitude or 9999)
+                table.insert(list, { model = d, pref = isPref, dist = distSq })
             end
         end
     end
-    return preferredMatch or anyEmpty
+
+    table.sort(list, function(a, b)
+        if a.pref ~= b.pref then
+            return a.pref > b.pref
+        end
+        return a.dist < b.dist
+    end)
+
+    local out = {}
+    for _, item in ipairs(list) do
+        table.insert(out, item.model)
+    end
+    return out
 end
 
 local function isAnyPlayMenuOpen()
@@ -1553,49 +1575,165 @@ local function isAnyPlayMenuOpen()
     return false
 end
 
-local function stepIntoEmptyQueueBox(preferredMapId)
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then
-        return false, "Character not loaded"
+local function isQueueBoxActiveOrStarted(qBox)
+    if not qBox or not qBox.Parent then
+        return false
     end
-
-    -- Already inside a queue box with its menu open
-    if isAnyPlayMenuOpen() then
-        return true, nil
+    if qBox:GetAttribute("QueueBusy") == true then
+        return true
     end
-
-    local qBox = findEmptyQueueBox(preferredMapId)
-    if not qBox then
-        return false, "No empty queue pad found"
+    local sp = qBox:FindFirstChild("ScreenPart")
+    local gui = sp and sp:FindFirstChild("Gui")
+    if gui and gui:IsA("LayerCollector") and gui.Enabled then
+        return true
     end
-
-    local zp = qBox:FindFirstChild("ZonePart")
-    if not zp or not zp:IsA("BasePart") then
-        return false, "Queue ZonePart missing"
-    end
-
-    local targetPos = zp.Position + Vector3.new(0, 0.5, 0)
-    local targetCF = CFrame.new(targetPos, targetPos + Vector3.new(0, 0, -1))
-    pcall(function()
-        hrp.AssemblyLinearVelocity = Vector3.zero
-        hrp.AssemblyAngularVelocity = Vector3.zero
-        char:PivotTo(targetCF)
-    end)
-
-    -- Wait for server to recognize player inside queue zone & open Play menu
-    local deadline = os.clock() + 3.2
-    while os.clock() < deadline and isAlive() do
-        if isAnyPlayMenuOpen() then
-            task.wait(0.15)
-            return true, nil
-        end
-        task.wait(0.1)
-    end
-    return false, "Queue pad didn't open menu (busy or blocked)"
+    return false
 end
 
-local function fireStartMode(matchType)
+local function getPadFrontDir(qBox)
+    local zp = qBox and qBox:FindFirstChild("ZonePart")
+    local sp = qBox and qBox:FindFirstChild("ScreenPart")
+    if zp and sp then
+        local flat = Vector3.new(zp.Position.X - sp.Position.X, 0, zp.Position.Z - sp.Position.Z)
+        if flat.Magnitude > 0.5 then
+            return flat.Unit
+        end
+    end
+    return Vector3.new(0, 0, 1)
+end
+
+local function walkOutOfQueueBox(qBox)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hrp then return end
+
+    local zp = qBox and qBox:FindFirstChild("ZonePart")
+    local frontDir = getPadFrontDir(qBox)
+    local outPos
+    if zp then
+        outPos = zp.Position + frontDir * 10.5 + Vector3.new(0, 0.5, 0)
+    else
+        outPos = hrp.Position + Vector3.new(10, 0, 0)
+    end
+
+    if hum then
+        pcall(function() hum:MoveTo(outPos) end)
+        local tEnd = os.clock() + 0.55
+        while os.clock() < tEnd and isAlive() do
+            if (hrp.Position - outPos).Magnitude < 2.2 then
+                break
+            end
+            task.wait(0.05)
+        end
+    end
+    if zp and (hrp.Position - zp.Position).Magnitude < 7.0 then
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            char:PivotTo(CFrame.new(outPos, outPos + frontDir))
+        end)
+    end
+    task.wait(0.25)
+end
+
+local function walkIntoQueueBox(qBox)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local zp = qBox and qBox:FindFirstChild("ZonePart")
+    if not hrp or not zp then
+        return false, "Character or ZonePart missing"
+    end
+
+    local frontDir = getPadFrontDir(qBox)
+    local outsidePos = zp.Position + frontDir * 8.5 + Vector3.new(0, 0.5, 0)
+    local insidePos = zp.Position + Vector3.new(0, 0.5, 0)
+
+    -- Always try 2 clean entries (walk in from front, then walk out & back in if zone missed)
+    for wiggle = 1, 2 do
+        if not isAlive() or not Config.AutoTP and not Hub.ModeManualStartActive then
+            return false, "Cancelled"
+        end
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            char:PivotTo(CFrame.new(outsidePos, insidePos))
+        end)
+        task.wait(0.15)
+
+        if hum then
+            pcall(function() hum:MoveTo(insidePos) end)
+            local tWalk = os.clock() + 0.9
+            while os.clock() < tWalk and isAlive() do
+                if isAnyPlayMenuOpen() then
+                    task.wait(0.15)
+                    return true, nil
+                end
+                if (hrp.Position - insidePos).Magnitude < 2.0 then
+                    break
+                end
+                task.wait(0.05)
+            end
+        end
+
+        if not isAnyPlayMenuOpen() then
+            pcall(function()
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+                char:PivotTo(CFrame.new(insidePos, insidePos - frontDir))
+            end)
+        end
+
+        local waitMenuEnd = os.clock() + 2.2
+        while os.clock() < waitMenuEnd and isAlive() do
+            if isAnyPlayMenuOpen() then
+                task.wait(0.15)
+                return true, nil
+            end
+            task.wait(0.1)
+        end
+
+        if wiggle == 1 then
+            setModeStatus("Menu didn't open — walking out & back in...", "amber")
+            walkOutOfQueueBox(qBox)
+        end
+    end
+    return false, "Pad didn't open menu"
+end
+
+local function clickVisibleMenuButton(action)
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg or type(firesignal) ~= "function" then return false end
+    local wanted = (action == "FindGame") and "find global" or "play game"
+    for _, mName in ipairs({ "PlayCampaignClassicMenu", "PlayEnduranceMenu" }) do
+        local m = pg:FindFirstChild(mName)
+        if m and m:IsA("ScreenGui") and m.Enabled then
+            for _, d in ipairs(m:GetDescendants()) do
+                if d:IsA("GuiButton") and d.Visible then
+                    local txt = ""
+                    if d:IsA("TextButton") and d.Text ~= "" then
+                        txt = d.Text
+                    else
+                        for _, lbl in ipairs(d:GetDescendants()) do
+                            if lbl:IsA("TextLabel") and lbl.Text ~= "" then
+                                txt = txt .. " " .. lbl.Text
+                            end
+                        end
+                    end
+                    if txt:lower():find(wanted, 1, true) then
+                        pcall(firesignal, d.Activated)
+                        pcall(firesignal, d.MouseButton1Click)
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function fireStartMode(matchType, isManual)
     resolveDeps(0)
     if #Hub.ModeCatalog == 0 then
         rebuildModeCatalog()
@@ -1603,12 +1741,12 @@ local function fireStartMode(matchType)
     if not validateModeSelection(false) then
         setModeStatus("No valid gamemode found.", "red")
         addLog("Mode teleport failed: empty catalog.")
-        return false
+        return false, "fatal"
     end
     if not ListenForMenuInputRE and not GameQueueService then
         setModeStatus("GameQueueService remote missing.", "red")
         addLog("Mode teleport failed: GameQueueService missing.")
-        return false
+        return false, "retry"
     end
 
     local mode = Hub.ModeById[Config.ModeCategory]
@@ -1625,7 +1763,7 @@ local function fireStartMode(matchType)
         local msg = "Locked: " .. formatModeSelectionSummary()
         setModeStatus(msg .. " — pick an unlocked stage.", "amber")
         addLog(msg)
-        return false
+        return false, "fatal"
     end
 
     local action = (matchType == "FindGame") and "FindGame" or "PlayGame"
@@ -1649,46 +1787,87 @@ local function fireStartMode(matchType)
         }
     end
 
-    -- Server requires player standing inside an empty GameQueue ZonePart before accepting ListenForMenuInput
-    local entered = false
-    local enterErr = nil
-    for attempt = 1, 2 do
-        setModeStatus("Teleporting to empty queue pad...", "amber")
-        entered, enterErr = stepIntoEmptyQueueBox(map.id)
-        if entered then
-            break
+    Hub.ModeManualStartActive = (isManual == true)
+    local pads = collectEmptyQueueBoxes(map.id, Hub.ModeBadPads)
+    if #pads == 0 then
+        table.clear(Hub.ModeBadPads)
+        pads = collectEmptyQueueBoxes(map.id, Hub.ModeBadPads)
+    end
+    if #pads == 0 and not isAnyPlayMenuOpen() then
+        Hub.ModeManualStartActive = false
+        setModeStatus("All queue pads busy — retrying...", "amber")
+        addLog("All queue pads busy — retrying.")
+        return false, "retry"
+    end
+
+    local maxTries = math.min(4, math.max(1, #pads))
+    for tryIdx = 1, maxTries do
+        if not isAlive() or (not isManual and not Config.AutoTP) then
+            Hub.ModeManualStartActive = false
+            return false, "fatal"
         end
-        task.wait(0.3)
-    end
-    if not entered then
-        local eMsg = "Queue pad error: " .. tostring(enterErr)
-        setModeStatus(eMsg, "red")
-        addLog(eMsg)
-        return false
-    end
 
-    pcall(armTeleportReloadIfEnabled, false)
-    local ok, err = pcall(function()
-        if ListenForMenuInputRE and ListenForMenuInputRE:IsA("RemoteEvent") then
-            ListenForMenuInputRE:FireServer(action, payload)
-        elseif GameQueueService and GameQueueService.ListenForMenuInput then
-            GameQueueService.ListenForMenuInput:Fire(action, payload)
-        else
-            error("ListenForMenuInput missing")
+        local qBox = pads[tryIdx]
+        if qBox and not isAnyPlayMenuOpen() then
+            setModeStatus(string.format("Entering queue pad %d/%d...", tryIdx, maxTries), "amber")
+            local entered, enterErr = walkIntoQueueBox(qBox)
+            if not entered then
+                Hub.ModeBadPads[qBox] = true
+                addLog(string.format("Pad %d/%d failed (%s) — trying next.", tryIdx, maxTries, tostring(enterErr)))
+                if tryIdx < maxTries then
+                    task.wait(0.25)
+                end
+                continue
+            end
         end
-    end)
 
-    if not ok then
-        local eMsg = "Queue error: " .. tostring(err)
-        setModeStatus(eMsg, "red")
-        addLog(eMsg)
-        return false
+        pcall(armTeleportReloadIfEnabled, false)
+        local ok, err = pcall(function()
+            if ListenForMenuInputRE and ListenForMenuInputRE:IsA("RemoteEvent") then
+                ListenForMenuInputRE:FireServer(action, payload)
+            elseif GameQueueService and GameQueueService.ListenForMenuInput then
+                GameQueueService.ListenForMenuInput:Fire(action, payload)
+            else
+                error("ListenForMenuInput missing")
+            end
+        end)
+
+        if not ok then
+            addLog("Queue remote error: " .. tostring(err))
+            if qBox then Hub.ModeBadPads[qBox] = true end
+            task.wait(0.3)
+            continue
+        end
+
+        -- Verify server actually accepted start (menu closed or queue pad turned busy/active)
+        local clickedFallback = false
+        local verifyEnd = os.clock() + 3.2
+        while os.clock() < verifyEnd and isAlive() do
+            if (not isAnyPlayMenuOpen()) or isQueueBoxActiveOrStarted(qBox) then
+                Hub.ModeManualStartActive = false
+                local okMsg = string.format("Queued %s: %s", action == "FindGame" and "Global" or "Solo", formatModeSelectionSummary())
+                setModeStatus(okMsg, "green")
+                addLog(okMsg .. " (" .. tostring(payload.GameLogicId) .. ")")
+                return true, "ok"
+            end
+            if not clickedFallback and (verifyEnd - os.clock()) <= 1.9 then
+                clickedFallback = true
+                clickVisibleMenuButton(action)
+            end
+            task.wait(0.1)
+        end
+
+        -- Menu never closed — pad may be glitched; walk out & try next pad
+        if qBox then
+            Hub.ModeBadPads[qBox] = true
+            walkOutOfQueueBox(qBox)
+        end
+        addLog(string.format("Start didn't register on pad %d/%d — retrying.", tryIdx, maxTries))
     end
 
-    local okMsg = string.format("Queued %s: %s", action == "FindGame" and "Global" or "Solo", formatModeSelectionSummary())
-    setModeStatus(okMsg, "green")
-    addLog(okMsg .. " (" .. tostring(payload.GameLogicId) .. ")")
-    return true
+    Hub.ModeManualStartActive = false
+    setModeStatus("Pads didn't start — retrying shortly...", "amber")
+    return false, "retry"
 end
 
 rebuildModeCatalog()
@@ -2735,6 +2914,12 @@ addCheckRow(CtrlCard, "Auto-Hide Open Popup", Config.AutoDismissPopup, function(
     Config.AutoDismissPopup = state
     saveConfig()
 end, C.Accent)
+
+addCheckRow(CtrlCard, "Save Auto Summon (Rejoin)", Config.SaveAutoSummon, function(state)
+    Config.SaveAutoSummon = (state == true)
+    saveConfig()
+    addLog("Save Auto Summon -> " .. (Config.SaveAutoSummon and "ON (keeps Auto Summon & crate on rejoin)" or "OFF (starts Auto Summon OFF on rejoin)"))
+end, C.Amber)
 
 do
     local row = Instance.new("Frame")
@@ -4215,7 +4400,10 @@ spawnTracked(function()
         if Hub.ModeCancelTP then
             Hub.ModeCancelTP = false
             Hub.ModeTPArmed = false
+            Hub.ModeTPFired = false
+            Hub.ModeQueuedCheckAt = 0
             Hub.ModeTPDeadline = 0
+            table.clear(Hub.ModeBadPads)
             Config.AutoTP = false
             saveConfig()
             if Hub.UIControls.AutoTPCheck and Hub.UIControls.AutoTPCheck.SetState then
@@ -4229,7 +4417,14 @@ spawnTracked(function()
             Hub.ModePlayNowReq = false
             Hub.ModeTPArmed = false
             Hub.ModeTPFired = true
-            pcall(fireStartMode, Config.ModeMatchType)
+            local okP, started, statusTag = pcall(fireStartMode, Config.ModeMatchType, true)
+            if okP and started then
+                Hub.ModeQueuedCheckAt = os.clock() + 14.0
+            elseif statusTag == "retry" and Config.AutoTP then
+                Hub.ModeTPFired = false
+                Hub.ModeTPArmed = true
+                Hub.ModeTPDeadline = os.clock() + 3.0
+            end
         end
 
         if Hub.ModeTPArmed and Config.AutoTP and not Hub.ModeTPFired then
@@ -4243,8 +4438,29 @@ spawnTracked(function()
                 Hub.ModeTPArmed = false
                 Hub.ModeTPFired = true
                 lastCountdownLog = -1
-                pcall(fireStartMode, Config.ModeMatchType)
+                local okA, started, statusTag = pcall(fireStartMode, Config.ModeMatchType, false)
+                if okA and started then
+                    Hub.ModeQueuedCheckAt = os.clock() + 14.0
+                elseif statusTag == "fatal" then
+                    Hub.ModeQueuedCheckAt = 0
+                else
+                    -- Retry automatically so player never gets stuck in Lobby
+                    Hub.ModeTPFired = false
+                    Hub.ModeTPArmed = true
+                    Hub.ModeTPDeadline = os.clock() + 3.0
+                    setModeStatus("Retrying queue pad in 3s...", "amber")
+                end
             end
+        end
+
+        -- Still in Lobby after queueing? Re-arm & retry automatically so we never get stuck!
+        if Hub.ModeTPFired and Config.AutoTP and Hub.ModeQueuedCheckAt > 0 and os.clock() >= Hub.ModeQueuedCheckAt then
+            Hub.ModeQueuedCheckAt = 0
+            Hub.ModeTPFired = false
+            Hub.ModeTPArmed = true
+            Hub.ModeTPDeadline = os.clock() + 2.5
+            setModeStatus("Still in Lobby — retrying queue pad...", "amber")
+            addLog("Still in Lobby after queue — retrying fresh pad.")
         end
 
         if Hub.ForceUnitRefresh then
