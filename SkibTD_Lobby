@@ -1514,6 +1514,30 @@ local function formatModeSelectionSummary()
     return table.concat(parts, " · ")
 end
 
+local function hasOtherPlayerInBox(model)
+    local zp = model and model:FindFirstChild("ZonePart")
+    if not zp or not zp:IsA("BasePart") then
+        return false
+    end
+    local halfX = zp.Size.X * 0.5 + 2.0
+    local halfY = zp.Size.Y * 0.5 + 3.5
+    local halfZ = zp.Size.Z * 0.5 + 2.0
+    local zcf = zp.CFrame
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local char = p.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local rel = zcf:PointToObjectSpace(hrp.Position)
+                if math.abs(rel.X) <= halfX and math.abs(rel.Y) <= halfY and math.abs(rel.Z) <= halfZ then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 local function isQueueBoxEmpty(model)
     if model:GetAttribute("QueueBusy") == true then
         return false
@@ -1525,6 +1549,9 @@ local function isQueueBoxEmpty(model)
     end
     local zp = model:FindFirstChild("ZonePart")
     if not zp or not zp:IsA("BasePart") then
+        return false
+    end
+    if hasOtherPlayerInBox(model) then
         return false
     end
     return true
@@ -1571,6 +1598,44 @@ local function isAnyPlayMenuOpen()
         if m and m:IsA("ScreenGui") and m.Enabled then
             return true
         end
+    end
+    return false
+end
+
+local function getNormalQueueFrame()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local ws = pg and pg:FindFirstChild("WindowScreen")
+    if not ws or not ws:IsA("ScreenGui") or not ws.Enabled then
+        return nil
+    end
+    local fr = ws:FindFirstChild("Frame")
+    local nq = fr and fr:FindFirstChild("NormalQueue")
+    if nq and nq:IsA("GuiObject") and nq.Visible then
+        return nq
+    end
+    return nil
+end
+
+local function isInNormalQueue()
+    return getNormalQueueFrame() ~= nil
+end
+
+local function clickNormalQueueStart()
+    local nq = getNormalQueueFrame()
+    if not nq then
+        return false
+    end
+    local sq = nq:FindFirstChild("StartQueue")
+    local btn = sq and (sq:FindFirstChild("ClickContainer") or sq:FindFirstChildWhichIsA("GuiButton", true))
+    if not btn or not btn:IsA("GuiButton") then
+        return false
+    end
+    if type(firesignal) == "function" then
+        pcall(firesignal, btn.Activated)
+        pcall(firesignal, btn.MouseButton1Click)
+        pcall(firesignal, btn.MouseButton1Down)
+        pcall(firesignal, btn.MouseButton1Up)
+        return true
     end
     return false
 end
@@ -1652,8 +1717,11 @@ local function walkIntoQueueBox(qBox)
 
     -- Always try 2 clean entries (walk in from front, then walk out & back in if zone missed)
     for wiggle = 1, 2 do
-        if not isAlive() or not Config.AutoTP and not Hub.ModeManualStartActive then
+        if not isAlive() or (not Config.AutoTP and not Hub.ModeManualStartActive) then
             return false, "Cancelled"
+        end
+        if hasOtherPlayerInBox(qBox) or qBox:GetAttribute("QueueBusy") == true then
+            return false, "Another player entered elevator"
         end
         pcall(function()
             hrp.AssemblyLinearVelocity = Vector3.zero
@@ -1666,6 +1734,10 @@ local function walkIntoQueueBox(qBox)
             pcall(function() hum:MoveTo(insidePos) end)
             local tWalk = os.clock() + 0.9
             while os.clock() < tWalk and isAlive() do
+                if hasOtherPlayerInBox(qBox) then
+                    walkOutOfQueueBox(qBox)
+                    return false, "Another player entered elevator"
+                end
                 if isAnyPlayMenuOpen() then
                     task.wait(0.15)
                     return true, nil
@@ -1675,6 +1747,11 @@ local function walkIntoQueueBox(qBox)
                 end
                 task.wait(0.05)
             end
+        end
+
+        if hasOtherPlayerInBox(qBox) then
+            walkOutOfQueueBox(qBox)
+            return false, "Another player entered elevator"
         end
 
         if not isAnyPlayMenuOpen() then
@@ -1691,6 +1768,10 @@ local function walkIntoQueueBox(qBox)
                 task.wait(0.15)
                 return true, nil
             end
+            if hasOtherPlayerInBox(qBox) then
+                walkOutOfQueueBox(qBox)
+                return false, "Another player entered elevator"
+            end
             task.wait(0.1)
         end
 
@@ -1705,10 +1786,17 @@ end
 local function clickVisibleMenuButton(action)
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if not pg or type(firesignal) ~= "function" then return false end
-    local wanted = (action == "FindGame") and "find global" or "play game"
+    local btnName = (action == "FindGame") and "FindGame" or "PlayGame"
+    local wantedTxt = (action == "FindGame") and "find global" or "play game"
     for _, mName in ipairs({ "PlayCampaignClassicMenu", "PlayEnduranceMenu" }) do
         local m = pg:FindFirstChild(mName)
         if m and m:IsA("ScreenGui") and m.Enabled then
+            local exact = m:FindFirstChild(btnName, true)
+            if exact and exact:IsA("GuiButton") and exact.Visible then
+                pcall(firesignal, exact.Activated)
+                pcall(firesignal, exact.MouseButton1Click)
+                return true
+            end
             for _, d in ipairs(m:GetDescendants()) do
                 if d:IsA("GuiButton") and d.Visible then
                     local txt = ""
@@ -1721,7 +1809,7 @@ local function clickVisibleMenuButton(action)
                             end
                         end
                     end
-                    if txt:lower():find(wanted, 1, true) then
+                    if txt:lower():find(wantedTxt, 1, true) then
                         pcall(firesignal, d.Activated)
                         pcall(firesignal, d.MouseButton1Click)
                         return true
@@ -1787,6 +1875,15 @@ local function fireStartMode(matchType, isManual)
         }
     end
 
+    -- Already inside an active queue countdown? Click Start directly — NEVER jump to another elevator!
+    if isInNormalQueue() then
+        local clicked = clickNormalQueueStart()
+        local msg = clicked and "Clicked Start on active queue!" or "Waiting in active queue..."
+        setModeStatus(msg, "green")
+        addLog(msg)
+        return true, "ok"
+    end
+
     Hub.ModeManualStartActive = (isManual == true)
     local pads = collectEmptyQueueBoxes(map.id, Hub.ModeBadPads)
     if #pads == 0 then
@@ -1795,8 +1892,8 @@ local function fireStartMode(matchType, isManual)
     end
     if #pads == 0 and not isAnyPlayMenuOpen() then
         Hub.ModeManualStartActive = false
-        setModeStatus("All queue pads busy — retrying...", "amber")
-        addLog("All queue pads busy — retrying.")
+        setModeStatus("All elevators occupied — waiting...", "amber")
+        addLog("All elevators occupied — waiting for an empty one.")
         return false, "retry"
     end
 
@@ -1839,20 +1936,39 @@ local function fireStartMode(matchType, isManual)
             continue
         end
 
-        -- Verify server actually accepted start (menu closed or queue pad turned busy/active)
+        -- Verify server actually accepted start (NormalQueue appeared, menu closed, or queue pad turned busy)
         local clickedFallback = false
-        local verifyEnd = os.clock() + 3.2
+        local verifyEnd = os.clock() + 3.6
         while os.clock() < verifyEnd and isAlive() do
+            if isInNormalQueue() then
+                task.wait(0.2)
+                local clicked = clickNormalQueueStart()
+                Hub.ModeManualStartActive = false
+                local okMsg = string.format("%s: %s", clicked and "Started" or "Queued", formatModeSelectionSummary())
+                setModeStatus(okMsg, "green")
+                addLog(okMsg .. " (" .. tostring(payload.GameLogicId) .. ")")
+                return true, "ok"
+            end
             if (not isAnyPlayMenuOpen()) or isQueueBoxActiveOrStarted(qBox) then
+                task.wait(0.25)
+                clickNormalQueueStart()
                 Hub.ModeManualStartActive = false
                 local okMsg = string.format("Queued %s: %s", action == "FindGame" and "Global" or "Solo", formatModeSelectionSummary())
                 setModeStatus(okMsg, "green")
                 addLog(okMsg .. " (" .. tostring(payload.GameLogicId) .. ")")
                 return true, "ok"
             end
-            if not clickedFallback and (verifyEnd - os.clock()) <= 1.9 then
+            if not clickedFallback and (verifyEnd - os.clock()) <= 2.4 then
                 clickedFallback = true
+                -- Fallback: click exact PlayGame/FindGame button AND re-fire remote once
                 clickVisibleMenuButton(action)
+                pcall(function()
+                    if ListenForMenuInputRE and ListenForMenuInputRE:IsA("RemoteEvent") then
+                        ListenForMenuInputRE:FireServer(action, payload)
+                    elseif GameQueueService and GameQueueService.ListenForMenuInput then
+                        GameQueueService.ListenForMenuInput:Fire(action, payload)
+                    end
+                end)
             end
             task.wait(0.1)
         end
@@ -1972,10 +2088,16 @@ local function performOpenCrate(crateKey, requestedAmount, fromAuto)
 
     local nowClk = os.clock()
     if bal < cost then
-        local msg = string.format("Low %s (%s / %s) — retrying while ON", entry.currency, formatNum(bal), formatNum(cost))
+        local msg = string.format("Low %s (%s / %s) — waiting while ON", entry.currency, formatNum(bal), formatNum(cost))
         if not fromAuto or (nowClk - Hub.LastWarnLow) >= 25 then
             Hub.LastWarnLow = nowClk
             addLog(msg)
+        end
+        if fromAuto then
+            -- Back off without hammering InvokeServer so AutoTP / UI never stall
+            Hub.LastSummonAt = nowClk + 1.5
+            Hub.UIDirty = true
+            return false, msg
         end
     end
 
@@ -4370,7 +4492,6 @@ spawnTracked(function()
     local lastFpsKeep = os.clock()
     local lastCache = os.clock()
     local lastModeSync = os.clock()
-    local lastCountdownLog = -1
 
     while isAlive() do
         if (os.clock() - lastCache) >= 0.6 then
@@ -4395,72 +4516,6 @@ spawnTracked(function()
             pcall(refreshModeAccessCache)
             setModeStatus(string.format("Refreshed %d mode(s) · %s", #Hub.ModeCatalog, formatModeSelectionSummary()), "sub")
             addLog("Refreshed gamemodes & stage unlocks.")
-        end
-
-        if Hub.ModeCancelTP then
-            Hub.ModeCancelTP = false
-            Hub.ModeTPArmed = false
-            Hub.ModeTPFired = false
-            Hub.ModeQueuedCheckAt = 0
-            Hub.ModeTPDeadline = 0
-            table.clear(Hub.ModeBadPads)
-            Config.AutoTP = false
-            saveConfig()
-            if Hub.UIControls.AutoTPCheck and Hub.UIControls.AutoTPCheck.SetState then
-                Hub.UIControls.AutoTPCheck.SetState(false)
-            end
-            setModeStatus("Auto TP cancelled.", "sub")
-            addLog("Auto TP cancelled.")
-        end
-
-        if Hub.ModePlayNowReq then
-            Hub.ModePlayNowReq = false
-            Hub.ModeTPArmed = false
-            Hub.ModeTPFired = true
-            local okP, started, statusTag = pcall(fireStartMode, Config.ModeMatchType, true)
-            if okP and started then
-                Hub.ModeQueuedCheckAt = os.clock() + 14.0
-            elseif statusTag == "retry" and Config.AutoTP then
-                Hub.ModeTPFired = false
-                Hub.ModeTPArmed = true
-                Hub.ModeTPDeadline = os.clock() + 3.0
-            end
-        end
-
-        if Hub.ModeTPArmed and Config.AutoTP and not Hub.ModeTPFired then
-            local rem = math.ceil(Hub.ModeTPDeadline - os.clock())
-            if rem > 0 then
-                if rem ~= lastCountdownLog then
-                    lastCountdownLog = rem
-                    setModeStatus(string.format("Auto TP in %ds → %s", rem, formatModeSelectionSummary()), "amber")
-                end
-            else
-                Hub.ModeTPArmed = false
-                Hub.ModeTPFired = true
-                lastCountdownLog = -1
-                local okA, started, statusTag = pcall(fireStartMode, Config.ModeMatchType, false)
-                if okA and started then
-                    Hub.ModeQueuedCheckAt = os.clock() + 14.0
-                elseif statusTag == "fatal" then
-                    Hub.ModeQueuedCheckAt = 0
-                else
-                    -- Retry automatically so player never gets stuck in Lobby
-                    Hub.ModeTPFired = false
-                    Hub.ModeTPArmed = true
-                    Hub.ModeTPDeadline = os.clock() + 3.0
-                    setModeStatus("Retrying queue pad in 3s...", "amber")
-                end
-            end
-        end
-
-        -- Still in Lobby after queueing? Re-arm & retry automatically so we never get stuck!
-        if Hub.ModeTPFired and Config.AutoTP and Hub.ModeQueuedCheckAt > 0 and os.clock() >= Hub.ModeQueuedCheckAt then
-            Hub.ModeQueuedCheckAt = 0
-            Hub.ModeTPFired = false
-            Hub.ModeTPArmed = true
-            Hub.ModeTPDeadline = os.clock() + 2.5
-            setModeStatus("Still in Lobby — retrying queue pad...", "amber")
-            addLog("Still in Lobby after queue — retrying fresh pad.")
         end
 
         if Hub.ForceUnitRefresh then
@@ -4518,5 +4573,95 @@ spawnTracked(function()
         end
 
         task.wait(0.05)
+    end
+end)
+
+-- Dedicated Auto-TP / Queue Thread (never blocked by AutoSummon or Trait rolling!)
+spawnTracked(function()
+    local lastCountdownLog = -1
+    local lastStartClickAt = 0
+    while isAlive() do
+        if Hub.ModeCancelTP then
+            Hub.ModeCancelTP = false
+            Hub.ModeTPArmed = false
+            Hub.ModeTPFired = false
+            Hub.ModeQueuedCheckAt = 0
+            Hub.ModeTPDeadline = 0
+            lastCountdownLog = -1
+            table.clear(Hub.ModeBadPads)
+            Config.AutoTP = false
+            saveConfig()
+            if Hub.UIControls.AutoTPCheck and Hub.UIControls.AutoTPCheck.SetState then
+                Hub.UIControls.AutoTPCheck.SetState(false)
+            end
+            setModeStatus("Auto TP cancelled.", "sub")
+            addLog("Auto TP cancelled.")
+        end
+
+        -- While standing inside our active NormalQueue, keep clicking Start and NEVER jump away!
+        if (Config.AutoTP or Hub.ModeTPFired) and isInNormalQueue() then
+            if (os.clock() - lastStartClickAt) >= 1.2 then
+                lastStartClickAt = os.clock()
+                local clicked = clickNormalQueueStart()
+                if clicked then
+                    setModeStatus("Queue active — clicked Start, teleporting...", "green")
+                end
+            end
+            if Hub.ModeQueuedCheckAt > 0 and os.clock() >= Hub.ModeQueuedCheckAt then
+                Hub.ModeQueuedCheckAt = os.clock() + 8.0
+            end
+            task.wait(0.2)
+            continue
+        end
+
+        if Hub.ModePlayNowReq then
+            Hub.ModePlayNowReq = false
+            Hub.ModeTPArmed = false
+            Hub.ModeTPFired = true
+            local okP, started, statusTag = pcall(fireStartMode, Config.ModeMatchType, true)
+            if okP and started then
+                Hub.ModeQueuedCheckAt = os.clock() + 22.0
+            elseif statusTag == "retry" and Config.AutoTP then
+                Hub.ModeTPFired = false
+                Hub.ModeTPArmed = true
+                Hub.ModeTPDeadline = os.clock() + 3.0
+            end
+        end
+
+        if Hub.ModeTPArmed and Config.AutoTP and not Hub.ModeTPFired then
+            local rem = math.ceil(Hub.ModeTPDeadline - os.clock())
+            if rem > 0 then
+                if rem ~= lastCountdownLog then
+                    lastCountdownLog = rem
+                    setModeStatus(string.format("Auto TP in %ds → %s", rem, formatModeSelectionSummary()), "amber")
+                end
+            else
+                Hub.ModeTPArmed = false
+                Hub.ModeTPFired = true
+                lastCountdownLog = -1
+                local okA, started, statusTag = pcall(fireStartMode, Config.ModeMatchType, false)
+                if okA and started then
+                    Hub.ModeQueuedCheckAt = os.clock() + 22.0
+                elseif statusTag == "fatal" then
+                    Hub.ModeQueuedCheckAt = 0
+                else
+                    Hub.ModeTPFired = false
+                    Hub.ModeTPArmed = true
+                    Hub.ModeTPDeadline = os.clock() + 3.0
+                    setModeStatus("Retrying queue pad in 3s...", "amber")
+                end
+            end
+        end
+
+        if Hub.ModeTPFired and Config.AutoTP and Hub.ModeQueuedCheckAt > 0 and os.clock() >= Hub.ModeQueuedCheckAt then
+            Hub.ModeQueuedCheckAt = 0
+            Hub.ModeTPFired = false
+            Hub.ModeTPArmed = true
+            Hub.ModeTPDeadline = os.clock() + 2.5
+            setModeStatus("Still in Lobby — retrying queue pad...", "amber")
+            addLog("Still in Lobby after queue — retrying fresh pad.")
+        end
+
+        task.wait(0.15)
     end
 end)
