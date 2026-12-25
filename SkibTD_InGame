@@ -15,8 +15,8 @@
       - Source.Rendering.UserInterfaceRendering.HotbarUnits
       - LocalPlayer:GetAttribute("Money") | workspace:GetAttribute("GameSpeed")
       - workspace.Map.PivotPointPart (map-relative anchor) | workspace.Map.PlaceAreas
-      - PlayerGui.MainGameplayMenu (Wave, GameSpeedButton1/2/3, GameSpeedResetButton)
-      - PlayerGui.GameOverMenu (PlayDock Replay / Leave — works on both Win & Lose!)
+      - PlayerGui.MainGameplayMenu (Wave, GameSpeedFrame.GameSpeedButtons.Slot1-3, Slot2.AutoSkipButton)
+      - PlayerGui.GameOverMenu (Main.GameOver Replay / Next / Leave — works on both Win & Lose!)
       - GameMatchService.RE.ReturnPlayerToLobby
 ]]
 
@@ -390,6 +390,9 @@ local Hub = {
     MatchEnded = false,
     MatchStartTime = nil,
     LastReplayClickAt = 0,
+    LastAutoSkipClickAt = 0,
+    LastSpeedClickAt = 0,
+    SpeedLockWarned = false,
     LastFpsReapplyAt = 0,
     LastGameOverText = "",
     UIDirty = true,
@@ -664,13 +667,20 @@ local function readWaveAndEndState()
                 end
             end
         end
-        local skipBtn = mgm:FindFirstChild("GameSpeedResetButton", true)
+        local skipBtn = mgm:FindFirstChild("AutoSkipButton", true)
         if skipBtn then
-            for _, d in ipairs(skipBtn:GetDescendants()) do
-                if d:IsA("TextLabel") and d.Text:find("Auto Skip") then
-                    Hub.Display.AutoSkip = d.Text:find("ON") ~= nil
-                    break
+            Hub.Display.AutoSkip = (LocalPlayer:GetAttribute("AutoSkip") == true)
+        else
+            local legacySkip = mgm:FindFirstChild("GameSpeedResetButton", true)
+            if legacySkip then
+                for _, d in ipairs(legacySkip:GetDescendants()) do
+                    if d:IsA("TextLabel") and d.Text:find("Auto Skip") then
+                        Hub.Display.AutoSkip = d.Text:find("ON") ~= nil
+                        break
+                    end
                 end
+            else
+                Hub.Display.AutoSkip = (LocalPlayer:GetAttribute("AutoSkip") == true)
             end
         end
     end
@@ -685,16 +695,31 @@ local function readWaveAndEndState()
     end
 
     local lower = titleTxt:lower()
-    if lower:find("game over") or lower:find("game lost") or lower:find("game won") then
+    if lower:find("game over") or lower:find("game lost") or lower:find("game won") or lower:find("victory") or lower:find("defeat") then
         gameOver = true
     end
 
     local gom = pg and pg:FindFirstChild("GameOverMenu")
-    local gomMain = gom and gom:FindFirstChild("Main")
-    if gomMain and gomMain:IsA("GuiObject") and gomMain.Visible then
-        local hasDock = gom:FindFirstChild("PlayDock", true)
-        if hasDock then
-            gameOver = true
+    if gom and gom.Enabled ~= false then
+        local gomMain = gom:FindFirstChild("Main")
+        if gomMain and gomMain:IsA("GuiObject") and gomMain.Visible then
+            local goFrame = gomMain:FindFirstChild("GameOver")
+            if goFrame and goFrame:IsA("GuiObject") and goFrame.Visible then
+                if goFrame:FindFirstChild("Replay") or goFrame:FindFirstChild("Leave") or goFrame:FindFirstChild("Next") then
+                    gameOver = true
+                else
+                    local mapFrame = goFrame:FindFirstChild("Map")
+                    local goTitle = mapFrame and mapFrame:FindFirstChild("Title")
+                    if goTitle and goTitle:IsA("TextLabel") then
+                        local gt = goTitle.Text:lower()
+                        if gt:find("victory") or gt:find("game over") or gt:find("game won") or gt:find("game lost") then
+                            gameOver = true
+                        end
+                    end
+                end
+            elseif gom:FindFirstChild("PlayDock", true) then
+                gameOver = true
+            end
         end
     end
 
@@ -1700,14 +1725,24 @@ local function startPlayback()
     end)
 end
 
--- GameOver Replay / Leave + Speed / Auto Skip UI helpers
+-- GameOver Replay / Next / Leave + Speed / Auto Skip UI helpers
 local function fireGuiBtn(btn)
     if not btn then return false end
     local fired = false
     if type(firesignal) == "function" then
-        pcall(firesignal, btn.Activated)
-        pcall(firesignal, btn.MouseButton1Click)
-        fired = true
+        local hasActConn = false
+        if type(getconnections) == "function" then
+            local okC, cs = pcall(getconnections, btn.Activated)
+            hasActConn = okC and type(cs) == "table" and #cs > 0
+        end
+        if pcall(firesignal, btn.Activated) then
+            fired = true
+        end
+        if not hasActConn then
+            if pcall(firesignal, btn.MouseButton1Click) then
+                fired = true
+            end
+        end
     end
     return fired
 end
@@ -1724,6 +1759,18 @@ local function getDockButtonText(btn)
     return ""
 end
 
+local function isVoteAlreadyFull(btn)
+    local txt = getDockButtonText(btn)
+    local curV, needV = txt:match("%((%d+)%s*/%s*(%d+)%)")
+    if curV and needV then
+        local c, n = tonumber(curV) or 0, tonumber(needV) or 0
+        if n > 0 and c >= n then
+            return true
+        end
+    end
+    return false
+end
+
 local function isVisibleInDock(inst, stopAt)
     local cur = inst
     while cur and cur ~= stopAt do
@@ -1735,21 +1782,47 @@ local function isVisibleInDock(inst, stopAt)
     return true
 end
 
+local function matchesDockAction(btn, actionName)
+    local nameLow = btn.Name:lower()
+    local textLow = getDockButtonText(btn):lower()
+    if actionName == "Next" then
+        return nameLow == "next" or nameLow:find("next") ~= nil or textLow:find("next") ~= nil
+    elseif actionName == "Replay" then
+        return nameLow == "replay" or nameLow == "playagain" or nameLow:find("replay") ~= nil
+            or textLow:find("replay") ~= nil or textLow:find("play again") ~= nil or textLow:find("restart") ~= nil
+    elseif actionName == "Leave" then
+        return nameLow == "leave" or textLow:find("leave") ~= nil
+    end
+    return false
+end
+
 local function findGameOverDockButton(actionName)
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local gom = pg and pg:FindFirstChild("GameOverMenu")
-    if not gom then return nil end
-    local dock = gom:FindFirstChild("PlayDock", true)
-    if not dock then return nil end
+    if not gom or gom.Enabled == false then return nil end
+    local gomMain = gom:FindFirstChild("Main")
+    if gomMain and gomMain:IsA("GuiObject") and not gomMain.Visible then return nil end
 
-    for _, d in ipairs(dock:GetDescendants()) do
-        if d:IsA("GuiButton") and isVisibleInDock(d, dock) then
-            local low = getDockButtonText(d):lower()
-            if actionName == "Next" and low:find("next") then
-                return d
-            elseif actionName == "Replay" and (low:find("replay") or low:find("play again") or low:find("restart")) then
-                return d
-            elseif actionName == "Leave" and low:find("leave") then
+    local containers = {}
+    local goFrame = gomMain and gomMain:FindFirstChild("GameOver")
+    if goFrame and goFrame:IsA("GuiObject") and goFrame.Visible then
+        table.insert(containers, goFrame)
+    end
+    local legacyDock = gom:FindFirstChild("PlayDock", true)
+    if legacyDock then
+        table.insert(containers, legacyDock)
+    end
+
+    for _, container in ipairs(containers) do
+        -- Direct button children first (current Fusion GameOverFrame layout)
+        for _, ch in ipairs(container:GetChildren()) do
+            if ch:IsA("GuiButton") and isVisibleInDock(ch, container) and matchesDockAction(ch, actionName) then
+                return ch
+            end
+        end
+        -- Descendant fallback (legacy PlayDock layout)
+        for _, d in ipairs(container:GetDescendants()) do
+            if d:IsA("GuiButton") and isVisibleInDock(d, container) and matchesDockAction(d, actionName) then
                 return d
             end
         end
@@ -1760,9 +1833,14 @@ end
 local function clickGameOverAction(actionName, manual)
     if actionName == "Next" then
         local btn = findGameOverDockButton("Next")
-        if btn and fireGuiBtn(btn) then
-            addLog(manual and "Clicked Next." or "Match ended — clicked Next.")
-            return true
+        if btn then
+            if not manual and isVoteAlreadyFull(btn) then
+                return true
+            end
+            if fireGuiBtn(btn) then
+                addLog(manual and "Clicked Next." or "Match ended — clicked Next.")
+                return true
+            end
         end
         if manual then
             addLog("No Next button available — doing nothing.")
@@ -1779,9 +1857,14 @@ local function clickGameOverAction(actionName, manual)
     end
 
     local btn = findGameOverDockButton(actionName)
-    if btn and fireGuiBtn(btn) then
-        addLog((manual and "Clicked " or "Match ended — clicked ") .. actionName .. ".")
-        return true
+    if btn then
+        if not manual and actionName == "Replay" and isVoteAlreadyFull(btn) then
+            return true
+        end
+        if fireGuiBtn(btn) then
+            addLog((manual and "Clicked " or "Match ended — clicked ") .. actionName .. ".")
+            return true
+        end
     end
     return false
 end
@@ -1791,37 +1874,93 @@ local function clickReplayOrLeave()
     return clickGameOverAction(Config.EndAction, false)
 end
 
-local function applySpeedAndSkip()
-    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    local mgm = pg and pg:FindFirstChild("MainGameplayMenu")
-    if not mgm then return end
+local function findSpeedButton(mgm, wanted)
+    local idx = (wanted == 1 and 1) or (wanted == 1.5 and 2) or (wanted == 2 and 3)
+    if not idx then return nil end
 
-    if Config.TargetSpeed ~= "Off" then
-        local wanted = SPEED_TO_NUM[Config.TargetSpeed]
-        local cur = tonumber(workspace:GetAttribute("GameSpeed")) or 1
-        if wanted and math.abs(cur - wanted) > 0.05 then
-            local idx = (wanted == 1 and 1) or (wanted == 1.5 and 2) or (wanted == 2 and 3)
-            if idx then
-                local holder = mgm:FindFirstChild("GameSpeedButton" .. tostring(idx), true)
-                local btn = holder and (holder:IsA("GuiButton") and holder or holder:FindFirstChildWhichIsA("GuiButton", true))
-                if btn then fireGuiBtn(btn) end
+    local wantedTxt = (wanted == 1 and "x1") or (wanted == 1.5 and "x1.5") or "x2"
+    local gsb = mgm:FindFirstChild("GameSpeedButtons", true)
+    if gsb then
+        local slot = gsb:FindFirstChild("Slot" .. tostring(idx))
+        local btn = slot and (slot:FindFirstChild("SpeedButton") or slot:FindFirstChildWhichIsA("GuiButton", true))
+        if btn then return btn end
+        for _, ch in ipairs(gsb:GetChildren()) do
+            local b = ch:IsA("GuiButton") and ch or ch:FindFirstChildWhichIsA("GuiButton", true)
+            if b then
+                local lbl = b:FindFirstChild("TextLabel", true)
+                if lbl and lbl:IsA("TextLabel") and lbl.Text:gsub("%s+", ""):lower() == wantedTxt then
+                    return b
+                end
             end
         end
     end
 
-    if Config.AutoSkipWaves then
-        local sb = mgm:FindFirstChild("GameSpeedResetButton", true)
-        if sb then
-            local isOff = false
-            for _, d in ipairs(sb:GetDescendants()) do
-                if d:IsA("TextLabel") and d.Text:find("OFF") then
-                    isOff = true
-                    break
+    local legacy = mgm:FindFirstChild("GameSpeedButton" .. tostring(idx), true)
+    if legacy then
+        return legacy:IsA("GuiButton") and legacy or legacy:FindFirstChildWhichIsA("GuiButton", true)
+    end
+    return nil
+end
+
+local function applySpeedAndSkip()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local mgm = pg and pg:FindFirstChild("MainGameplayMenu")
+    if not mgm then return end
+    local now = os.clock()
+
+    if Config.TargetSpeed ~= "Off" and (now - (Hub.LastSpeedClickAt or 0)) >= 1.2 then
+        local wanted = SPEED_TO_NUM[Config.TargetSpeed]
+        local rawSpeed = tonumber(workspace:GetAttribute("GameSpeed")) or 1
+        local santaBonus = tonumber(workspace:GetAttribute("SantaSpeedBonus")) or 0
+        local baseSpeed = rawSpeed - santaBonus
+        local alreadyActive = (wanted == 1 and baseSpeed <= 1.05)
+            or (wanted == 1.5 and baseSpeed > 1.05 and baseSpeed <= 1.55)
+            or (wanted == 2 and baseSpeed > 1.55)
+
+        if wanted and not alreadyActive then
+            local btn = findSpeedButton(mgm, wanted)
+            if btn then
+                local lock = btn:FindFirstChild("Lock", true)
+                if lock and lock:IsA("GuiObject") and lock.Visible then
+                    if not Hub.SpeedLockWarned then
+                        Hub.SpeedLockWarned = true
+                        addLog(string.format("%s locked (missing 2xSpeed gamepass) — skipping.", tostring(Config.TargetSpeed)))
+                    end
+                else
+                    Hub.LastSpeedClickAt = now
+                    fireGuiBtn(btn)
                 end
             end
-            if isOff then
+        end
+    end
+
+    if Config.AutoSkipWaves and (now - (Hub.LastAutoSkipClickAt or 0)) >= 1.5 then
+        local sb = mgm:FindFirstChild("AutoSkipButton", true)
+        if sb then
+            if LocalPlayer:GetAttribute("AutoSkip") ~= true then
                 local btn = sb:IsA("GuiButton") and sb or sb:FindFirstChildWhichIsA("GuiButton", true)
-                if btn then fireGuiBtn(btn) end
+                if btn then
+                    Hub.LastAutoSkipClickAt = now
+                    fireGuiBtn(btn)
+                end
+            end
+        else
+            local legacy = mgm:FindFirstChild("GameSpeedResetButton", true)
+            if legacy then
+                local isOff = false
+                for _, d in ipairs(legacy:GetDescendants()) do
+                    if d:IsA("TextLabel") and d.Text:find("OFF") then
+                        isOff = true
+                        break
+                    end
+                end
+                if isOff then
+                    local btn = legacy:IsA("GuiButton") and legacy or legacy:FindFirstChildWhichIsA("GuiButton", true)
+                    if btn then
+                        Hub.LastAutoSkipClickAt = now
+                        fireGuiBtn(btn)
+                    end
+                end
             end
         end
     end
@@ -3180,6 +3319,7 @@ spawnTracked(function()
                     wasActive = false
                     Hub.MatchStartTime = nil
                     Hub.AutoPlayAttemptedRound = false
+                    Hub.SpeedLockWarned = false
                     table.clear(Hub.AbilityCooldowns)
                     table.clear(Hub.GlobalAbilityCooldowns)
                     table.clear(Hub.RecentSoldEvents)
