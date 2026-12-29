@@ -297,6 +297,7 @@ end
 
 local CratesModule, UnitsModule, CurrenciesModule, TraitsModule, TraitRaritiesModule, ReplicaModule, KnitModule
 local CampaignConfigsModule, GenericMapConfigsModule, DifficultyConfigsModule, RarityConfigsModule
+local DoomsdayModule, ItemConfigsModule, DoomsdayActionRF
 local CrateService, OpenCrateRF, CrateOpenedRE
 local TraitService, RollTraitRF, SetIgnoredRF, ClientReceivedRollRE
 local UnitMethodsService, SellUnitRF
@@ -313,6 +314,7 @@ local function resolveDeps(maxWaitSec)
             and (SellUnitRF or UnitMethodsService)
             and (ListenForMenuInputRE or GameQueueService)
             and (FetchActsAccessRF or CampaignClassicService)
+            and DoomsdayModule and ItemConfigsModule and DoomsdayActionRF
         if allReady then
             return
         end
@@ -360,6 +362,18 @@ local function resolveDeps(maxWaitSec)
         end
         if not RarityConfigsModule and skibCfgs then
             RarityConfigsModule = safeRequire(skibCfgs:FindFirstChild("RarityConfigs"))
+        end
+        if not ItemConfigsModule and skibCfgs then
+            ItemConfigsModule = safeRequire(skibCfgs:FindFirstChild("ItemConfigs"))
+        end
+        if not DoomsdayModule then
+            DoomsdayModule = safeRequire(ReplicatedStorage:FindFirstChild("Doomsday"))
+        end
+        if not DoomsdayActionRF then
+            local da = ReplicatedStorage:FindFirstChild("DoomsdayAction")
+            if da and da:IsA("RemoteFunction") then
+                DoomsdayActionRF = da
+            end
         end
         if not ReplicaModule and src then
             ReplicaModule = safeRequire(src:FindFirstChild("Replica"))
@@ -809,6 +823,93 @@ local function rebuildCrateCatalog()
             end
         end
     end
+    -- Dynamically append Doomsday Event crates (Astro Keys via DoomsdayAction)
+    if type(DoomsdayModule) == "table" and DoomsdayActionRF then
+        if type(DoomsdayModule.Crate) == "table" then
+            local doomContents = {}
+            for _, item in ipairs(DoomsdayModule.Crate) do
+                if type(item) == "table" and type(item[1]) == "string" then
+                    local uKey = item[1]
+                    local uDef = (type(UnitsModule) == "table" and type(UnitsModule[uKey]) == "table") and UnitsModule[uKey] or nil
+                    local uDisp = (uDef and (uDef.DisplayName or uDef.Name)) or uKey
+                    local uRar = (uDef and type(uDef.Rarity) == "string" and uDef.Rarity) or "Unknown"
+                    table.insert(doomContents, {
+                        unitName = uKey,
+                        displayName = tostring(uDisp),
+                        rarity = uRar,
+                        chance = tonumber(item[2]) or 0,
+                    })
+                end
+            end
+            table.sort(doomContents, function(a, b)
+                if a.chance ~= b.chance then return a.chance < b.chance end
+                return a.displayName:lower() < b.displayName:lower()
+            end)
+            local doomEntry = {
+                key = "Doom_Crate",
+                id = "Doom_Crate",
+                name = "Doom Crate",
+                currency = "Astro Keys",
+                itemKey = "ArmadaCrateKey",
+                price = 1,
+                onSale = true,
+                isRotating = false,
+                isEvent = true,
+                eventAction = "Roll",
+                order = 0,
+                icon = "rbxassetid://102004588338304",
+                contents = doomContents,
+            }
+            Hub.CrateByKey[doomEntry.key] = doomEntry
+            table.insert(Hub.CrateCatalog, doomEntry)
+        end
+
+        local rawDrops = DoomsdayActionRF:GetAttribute("MaterialDrops")
+        if type(rawDrops) == "string" and rawDrops ~= "" then
+            local okJ, dropsTbl = pcall(HttpService.JSONDecode, HttpService, rawDrops)
+            if okJ and type(dropsTbl) == "table" then
+                local matContents = {}
+                for _, item in ipairs(dropsTbl) do
+                    if type(item) == "table" and type(item[1]) == "string" then
+                        local iKey = item[1]
+                        local pct = tonumber(item[2]) or 0
+                        local qty = tonumber(item[3]) or 1
+                        local iDef = (type(ItemConfigsModule) == "table" and type(ItemConfigsModule[iKey]) == "table") and ItemConfigsModule[iKey] or nil
+                        local iDisp = (iDef and iDef.Name) or iKey
+                        local iRar = (iDef and type(iDef.RarityId) == "string" and iDef.RarityId) or "Common"
+                        table.insert(matContents, {
+                            unitName = iKey,
+                            displayName = string.format("%s x%d", tostring(iDisp), math.floor(qty)),
+                            rarity = iRar,
+                            chance = pct,
+                        })
+                    end
+                end
+                table.sort(matContents, function(a, b)
+                    if a.chance ~= b.chance then return a.chance < b.chance end
+                    return a.displayName:lower() < b.displayName:lower()
+                end)
+                local matEntry = {
+                    key = "Doom_MaterialCrate",
+                    id = "Doom_MaterialCrate",
+                    name = "Material Crate",
+                    currency = "Astro Keys",
+                    itemKey = "ArmadaCrateKey",
+                    price = 1,
+                    onSale = true,
+                    isRotating = false,
+                    isEvent = true,
+                    eventAction = "RollMaterials",
+                    order = 1,
+                    icon = "rbxassetid://133353804810557",
+                    contents = matContents,
+                }
+                Hub.CrateByKey[matEntry.key] = matEntry
+                table.insert(Hub.CrateCatalog, matEntry)
+            end
+        end
+    end
+
     table.sort(Hub.CrateCatalog, function(a, b)
         if a.onSale ~= b.onSale then
             return a.onSale
@@ -842,12 +943,30 @@ local function getReplicaData()
     return Hub.CachedReplicaData
 end
 
+local function getItemAmount(itemKey, data)
+    data = data or getReplicaData()
+    if data and type(data.Items) == "table" and type(data.Items.Amounts) == "table" and type(itemKey) == "string" and itemKey ~= "" then
+        local val = tonumber(data.Items.Amounts[itemKey])
+        if val then
+            return math.floor(val)
+        end
+    end
+    return 0
+end
+
 local function getCurrencyAmount(currencyKey, data)
     data = data or getReplicaData()
     if data and type(currencyKey) == "string" and currencyKey ~= "" then
+        if currencyKey == "Astro Keys" then
+            return getItemAmount("ArmadaCrateKey", data)
+        end
         local val = tonumber(data[currencyKey])
         if val then
             return math.floor(val)
+        end
+        local entry = Hub.CrateByKey[Config.SelectedCrate]
+        if entry and entry.currency == currencyKey and entry.itemKey then
+            return getItemAmount(entry.itemKey, data)
         end
     end
     return 0
@@ -860,10 +979,15 @@ local function refreshCurrencyCache()
     end
     Hub.CurrencyCache.Coins = math.floor(tonumber(data.Coins) or 0)
     Hub.CurrencyCache.Gems = math.floor(tonumber(data.Gems) or 0)
+    Hub.CurrencyCache["Astro Keys"] = getItemAmount("ArmadaCrateKey", data)
     for _, entry in ipairs(Hub.CrateCatalog) do
         local cKey = entry.currency
         if cKey and cKey ~= "" then
-            Hub.CurrencyCache[cKey] = math.floor(tonumber(data[cKey]) or 0)
+            if entry.itemKey then
+                Hub.CurrencyCache[cKey] = getItemAmount(entry.itemKey, data)
+            else
+                Hub.CurrencyCache[cKey] = math.floor(tonumber(data[cKey]) or 0)
+            end
         end
     end
 end
@@ -2336,8 +2460,15 @@ local function performOpenCrate(crateKey, requestedAmount, fromAuto)
     if not entry then
         return false, "Select a valid crate first"
     end
-    if not OpenCrateRF and not CrateService then
-        return false, "CrateService remote missing"
+    local isEventCrate = (type(entry.eventAction) == "string" and entry.eventAction ~= "")
+    if isEventCrate then
+        if not DoomsdayActionRF then
+            return false, "DoomsdayAction remote missing"
+        end
+    else
+        if not OpenCrateRF and not CrateService then
+            return false, "CrateService remote missing"
+        end
     end
 
     local amt = tonumber(requestedAmount) or Config.OpenAmount
@@ -2380,6 +2511,66 @@ local function performOpenCrate(crateKey, requestedAmount, fromAuto)
     Hub.LastOpenedAmt = amt
     Hub.LastOpenedCost = cost
     Hub.UIDirty = true
+
+    if isEventCrate then
+        local okCall, msgRes, okFlag, wonList = pcall(function()
+            return DoomsdayActionRF:InvokeServer(entry.eventAction, amt)
+        end)
+        Hub.Summoning = false
+        if not okCall then
+            local errMsg = "Event open error (retrying): " .. tostring(msgRes)
+            if not fromAuto or (nowClk - Hub.LastWarnErr) >= 15 then
+                Hub.LastWarnErr = nowClk
+                addLog(errMsg)
+            end
+            if fromAuto then Hub.LastSummonAt = nowClk + 1.5 end
+            Hub.UIDirty = true
+            return false, errMsg
+        end
+        if not okFlag then
+            local errMsg = tostring(msgRes or "Cannot open event crate")
+            if not fromAuto or (nowClk - Hub.LastWarnErr) >= 20 then
+                Hub.LastWarnErr = nowClk
+                addLog(entry.name .. ": " .. errMsg)
+            end
+            if fromAuto then Hub.LastSummonAt = nowClk + 1.5 end
+            Hub.UIDirty = true
+            return false, errMsg
+        end
+        local count = (type(wonList) == "table" and #wonList > 0 and #wonList) or amt
+        Hub.SessionPulls = Hub.SessionPulls + count
+        Hub.SessionSpent = Hub.SessionSpent + (entry.price * count)
+        local names = {}
+        if type(wonList) == "table" then
+            for i = 1, math.min(#wonList, 4) do
+                local item = wonList[i]
+                local rKey = (type(item) == "table" and (item.UnitName or item.Name or item.Id)) or tostring(item)
+                if entry.eventAction == "RollMaterials" and type(ItemConfigsModule) == "table" and type(ItemConfigsModule[rKey]) == "table" then
+                    local iDef = ItemConfigsModule[rKey]
+                    table.insert(names, tostring(iDef.Name or rKey))
+                else
+                    local uDef = (type(UnitsModule) == "table" and type(UnitsModule[rKey]) == "table") and UnitsModule[rKey] or nil
+                    local disp = (uDef and (uDef.DisplayName or uDef.Name)) or rKey
+                    local rar = (uDef and type(uDef.Rarity) == "string" and uDef.Rarity) or getUnitRarity(rKey)
+                    table.insert(names, rar ~= "Unknown" and (tostring(disp) .. " [" .. rar .. "]") or tostring(disp))
+                end
+            end
+            if #wonList > 4 then
+                table.insert(names, "+" .. tostring(#wonList - 4) .. " more")
+            end
+        end
+        if #names > 0 then
+            addLog(string.format("Opened %dx %s: %s", count, entry.name, table.concat(names, ", ")))
+        else
+            addLog(string.format("Opened %dx %s", count, entry.name))
+        end
+        if Config.AutoDismissPopup then
+            task.delay(0.1, dismissCratePopup)
+            task.delay(0.45, dismissCratePopup)
+        end
+        Hub.UIDirty = true
+        return true
+    end
 
     local ok, err = pcall(function()
         if OpenCrateRF and OpenCrateRF:IsA("RemoteFunction") then
@@ -3630,7 +3821,7 @@ local function refreshCratePreviewUI()
         PreviewSub.Size = UDim2.new(1, -16, 0, 13)
     end
 
-    PreviewTitle.Text = entry.name .. (entry.isRotating and "  (Rotating)" or "")
+    PreviewTitle.Text = entry.name .. (entry.isEvent and "  (Event)" or (entry.isRotating and "  (Rotating)" or ""))
     local contents = entry.contents or {}
     PreviewSub.Text = string.format("%s %s  ·  %d unit(s)", formatNum(entry.price), entry.currency, #contents)
 
@@ -3757,7 +3948,7 @@ local function refreshCrateListUI()
         nameLbl.TextColor3 = C.Text
         nameLbl.TextXAlignment = Enum.TextXAlignment.Left
         nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
-        nameLbl.Text = entry.name .. (entry.onSale and "" or " (Off-Sale)")
+        nameLbl.Text = entry.name .. (entry.isEvent and " (Event)" or (entry.onSale and "" or " (Off-Sale)"))
         nameLbl.Parent = row
 
         local bal = getCachedCurrency(entry.currency)
@@ -5147,6 +5338,7 @@ spawnTracked(function()
             if #Hub.TraitCatalog == 0 then pcall(rebuildTraitCatalog) end
             if #Hub.ModeCatalog == 0 then pcall(rebuildModeCatalog) end
             if #Hub.AutoSellCatalog == 0 then pcall(rebuildAutoSellRarityCatalog) end
+            if DoomsdayActionRF and not Hub.CrateByKey["Doom_Crate"] then pcall(rebuildCrateCatalog) end
             pcall(refreshCurrencyCache)
             pcall(refreshTraitUnitsCache, false)
         end
