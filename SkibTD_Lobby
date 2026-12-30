@@ -298,6 +298,8 @@ end
 local CratesModule, UnitsModule, CurrenciesModule, TraitsModule, TraitRaritiesModule, ReplicaModule, KnitModule
 local CampaignConfigsModule, GenericMapConfigsModule, DifficultyConfigsModule, RarityConfigsModule
 local DoomsdayModule, ItemConfigsModule, DoomsdayActionRF
+local SeasonPassesModule, ChallengesIndexModule
+local ClaimTiersRF, ClaimQuestRF, ClaimChallengeRF
 local CrateService, OpenCrateRF, CrateOpenedRE
 local TraitService, RollTraitRF, SetIgnoredRF, ClientReceivedRollRE
 local UnitMethodsService, SellUnitRF
@@ -315,6 +317,8 @@ local function resolveDeps(maxWaitSec)
             and (ListenForMenuInputRE or GameQueueService)
             and (FetchActsAccessRF or CampaignClassicService)
             and DoomsdayModule and ItemConfigsModule and DoomsdayActionRF
+            and SeasonPassesModule and ChallengesIndexModule
+            and ClaimTiersRF and ClaimQuestRF and ClaimChallengeRF
         if allReady then
             return
         end
@@ -344,6 +348,12 @@ local function resolveDeps(maxWaitSec)
         end
         if not TraitsModule and idx then
             TraitsModule = safeRequire(idx:FindFirstChild("Traits"))
+        end
+        if not SeasonPassesModule and idx then
+            SeasonPassesModule = safeRequire(idx:FindFirstChild("SeasonPasses"))
+        end
+        if not ChallengesIndexModule and idx then
+            ChallengesIndexModule = safeRequire(idx:FindFirstChild("Challenges"))
         end
         if not TraitRaritiesModule and sharedUI then
             local cfgs = sharedUI:FindFirstChild("Configurations")
@@ -403,7 +413,7 @@ local function resolveDeps(maxWaitSec)
                 if okC and csvc then CampaignClassicService = csvc end
             end
         end
-        if (not OpenCrateRF or not CrateOpenedRE or not RollTraitRF or not SetIgnoredRF or not ClientReceivedRollRE or not SellUnitRF or not ListenForMenuInputRE or not FetchActsAccessRF) and pkgs and pkgs:FindFirstChild("_Index") then
+        if (not OpenCrateRF or not CrateOpenedRE or not RollTraitRF or not SetIgnoredRF or not ClientReceivedRollRE or not SellUnitRF or not ListenForMenuInputRE or not FetchActsAccessRF or not ClaimTiersRF or not ClaimQuestRF or not ClaimChallengeRF) and pkgs and pkgs:FindFirstChild("_Index") then
             for _, d in ipairs(pkgs._Index:GetDescendants()) do
                 if d.Name == "CrateService" and d:IsA("Folder") then
                     local rf = d:FindFirstChild("RF")
@@ -434,6 +444,21 @@ local function resolveDeps(maxWaitSec)
                     local rf = d:FindFirstChild("RF")
                     if rf then
                         FetchActsAccessRF = FetchActsAccessRF or rf:FindFirstChild("FetchActsAccess")
+                    end
+                elseif d.Name == "SeasonpassService" and d:IsA("Folder") then
+                    local rf = d:FindFirstChild("RF")
+                    if rf then
+                        ClaimTiersRF = ClaimTiersRF or rf:FindFirstChild("ClaimTiers")
+                    end
+                elseif d.Name == "QuestService" and d:IsA("Folder") then
+                    local rf = d:FindFirstChild("RF")
+                    if rf then
+                        ClaimQuestRF = ClaimQuestRF or rf:FindFirstChild("ClaimQuest")
+                    end
+                elseif d.Name == "ChallengeService" and d:IsA("Folder") then
+                    local rf = d:FindFirstChild("RF")
+                    if rf then
+                        ClaimChallengeRF = ClaimChallengeRF or rf:FindFirstChild("ClaimChallenge")
                     end
                 end
             end
@@ -511,6 +536,20 @@ local Hub = {
     AutoSellAttempted = {},
     AutoSellBusy = false,
     SessionAutoSold = 0,
+    RewardsBusy = false,
+    RewardsClaimAllReq = false,
+    SessionRewardsClaimed = 0,
+    LastRewardsCheckAt = 0,
+    RewardsCache = {
+        doomText = "Doomsday Pass: ...",
+        doomReady = 0,
+        bossText = "Boss Event: ...",
+        bossReady = 0,
+        seasonText = "Season Pass: ...",
+        seasonReady = 0,
+        questText = "Quests / Challenges: ...",
+        questReady = 0,
+    },
     CurrencyCache = {},
     CachedReplicaData = nil,
     Connections = {},
@@ -589,6 +628,10 @@ local Config = {
     ModeActId = "Act1",
     ModeDiffId = "Normal",
     ModeMatchType = "PlayGame",
+    AutoClaimDoomPass = false,
+    AutoClaimBossPass = false,
+    AutoClaimSeasonPass = false,
+    AutoClaimQuests = false,
     FPSCap = 60,
     AntiAFK = true,
     AntiAFKMode = "Combo (All Safe)",
@@ -607,7 +650,7 @@ local function loadConfig()
     if type(s.OpenAmount) == "number" and table.find(OPEN_AMOUNTS, s.OpenAmount) then
         Config.OpenAmount = s.OpenAmount
     end
-    for _, k in ipairs({ "AutoSummon", "SaveAutoSummon", "AutoSellEnabled", "SaveAutoSell", "FallbackLower", "ShowOffSale", "AutoDismissPopup", "AntiAFK" }) do
+    for _, k in ipairs({ "AutoSummon", "SaveAutoSummon", "AutoSellEnabled", "SaveAutoSell", "FallbackLower", "ShowOffSale", "AutoDismissPopup", "AutoClaimDoomPass", "AutoClaimBossPass", "AutoClaimSeasonPass", "AutoClaimQuests", "AntiAFK" }) do
         if type(s[k]) == "boolean" then
             Config[k] = s[k]
         end
@@ -2965,7 +3008,7 @@ TabLine.BackgroundColor3 = C.Stroke
 TabLine.BorderSizePixel = 0
 TabLine.Parent = TabBar
 
-local TabNames = { "Summon", "Crates", "Traits", "Modes", "Configs" }
+local TabNames = { "Summon", "Crates", "Traits", "Modes", "Rewards", "Configs" }
 local TabButtons, TabUnderlines = {}, {}
 
 local Body = Instance.new("Frame")
@@ -2992,7 +3035,7 @@ for i, name in ipairs(TabNames) do
     btn.Position = UDim2.new((i - 1) * w, 0, 0, 0)
     btn.BackgroundTransparency = 1
     btn.Font = Enum.Font.GothamSemibold
-    btn.TextSize = 11
+    btn.TextSize = 10
     btn.TextColor3 = C.Muted
     btn.Text = name
     btn.Parent = TabBar
@@ -4926,7 +4969,289 @@ local function refreshModesUI()
     ModeSummaryLbl.Text = formatModeSelectionSummary()
 end
 
--- ==================== TAB 5: CONFIGS & LOGS ====================
+-- ==================== TAB 5: REWARDS (EVENT PASSES & QUESTS) ====================
+local RewardsPage = UI.Pages.Rewards
+
+local RewardsStatusCard = createCard(RewardsPage, "Live Reward Progress")
+local function makeRewardInfoRow(parent, initial)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 0, 20)
+    lbl.BackgroundColor3 = C.Row
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 11
+    lbl.TextColor3 = C.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.Text = "  " .. initial
+    lbl.Parent = parent
+    addCorner(lbl, 5)
+    return lbl
+end
+
+local RewardDoomLbl = makeRewardInfoRow(RewardsStatusCard, "Doomsday Pass: loading...")
+local RewardBossLbl = makeRewardInfoRow(RewardsStatusCard, "Boss Event: loading...")
+local RewardSeasonLbl = makeRewardInfoRow(RewardsStatusCard, "Season Pass: loading...")
+local RewardQuestLbl = makeRewardInfoRow(RewardsStatusCard, "Quests / Challenges: loading...")
+local RewardTotalLbl = makeRewardInfoRow(RewardsStatusCard, "Session Claimed: 0")
+RewardTotalLbl.TextColor3 = C.Green
+
+local RewardsCtrlCard = createCard(RewardsPage, "Auto-Collect (Saveable)")
+
+Hub.UIControls.AutoClaimDoomPass = addCheckRow(RewardsCtrlCard, "Doomsday Pass (Free & Prem)", Config.AutoClaimDoomPass, function(s)
+    Config.AutoClaimDoomPass = s
+    saveConfig()
+    addLog("Auto-Claim Doomsday Pass -> " .. (s and "ON" or "OFF"))
+end, C.Green)
+
+Hub.UIControls.AutoClaimBossPass = addCheckRow(RewardsCtrlCard, "Boss Event Pass (Damage)", Config.AutoClaimBossPass, function(s)
+    Config.AutoClaimBossPass = s
+    saveConfig()
+    addLog("Auto-Claim Boss Event -> " .. (s and "ON" or "OFF"))
+end, C.Green)
+
+Hub.UIControls.AutoClaimSeasonPass = addCheckRow(RewardsCtrlCard, "Season / Event Pass", Config.AutoClaimSeasonPass, function(s)
+    Config.AutoClaimSeasonPass = s
+    saveConfig()
+    addLog("Auto-Claim Season Pass -> " .. (s and "ON" or "OFF"))
+end, C.Accent)
+
+Hub.UIControls.AutoClaimQuests = addCheckRow(RewardsCtrlCard, "Quests & Pass Challenges", Config.AutoClaimQuests, function(s)
+    Config.AutoClaimQuests = s
+    saveConfig()
+    addLog("Auto-Claim Quests/Challenges -> " .. (s and "ON" or "OFF"))
+end, C.Accent)
+
+local ClaimAllBtn = Instance.new("TextButton")
+ClaimAllBtn.Size = UDim2.new(1, 0, 0, 32)
+ClaimAllBtn.BackgroundColor3 = Color3.fromRGB(28, 102, 72)
+ClaimAllBtn.Font = Enum.Font.GothamBold
+ClaimAllBtn.TextSize = 12
+ClaimAllBtn.TextColor3 = Color3.new(1, 1, 1)
+ClaimAllBtn.Text = "Claim All Ready Now"
+ClaimAllBtn.Parent = RewardsCtrlCard
+addCorner(ClaimAllBtn, 6)
+addStroke(ClaimAllBtn, C.Green, 1)
+trackConn(ClaimAllBtn.MouseButton1Click:Connect(function()
+    Hub.RewardsClaimAllReq = true
+    addLog("Scanning & claiming all ready rewards...")
+end))
+
+-- Helper functions run ONLY in background loop (never inside UI thread)
+function Hub.ScanAndClaimRewards(forceAll)
+    if Hub.RewardsBusy then return end
+    Hub.RewardsBusy = true
+    local data = getReplicaData()
+    if not data then
+        Hub.RewardsBusy = false
+        return
+    end
+
+    local claimedNow = 0
+    local rc = Hub.RewardsCache
+
+    -- 1. Doomsday Pass (Free & Premium) + Boss Event Pass
+    local ddData = (type(data.Doomsday) == "table") and data.Doomsday or nil
+    local ddTracks = nil
+    if DoomsdayModule and type(DoomsdayModule.tracks) == "function" then
+        local okT, tr = pcall(DoomsdayModule.tracks)
+        if okT and type(tr) == "table" then ddTracks = tr end
+    end
+
+    if ddData and ddTracks then
+        local xp = tonumber(ddData.xp) or 0
+        local bossDmg = tonumber(ddData.boss) or 0
+        local hasPrem = (ddData.premium == true)
+        local claims = (type(ddData.claims) == "table") and ddData.claims or {}
+
+        local function collectSparse(tbl)
+            local indices = {}
+            if type(tbl) == "table" then
+                for k, v in pairs(tbl) do
+                    if type(v) == "table" then
+                        table.insert(indices, k)
+                    end
+                end
+                table.sort(indices, function(a, b) return (tonumber(a) or 0) < (tonumber(b) or 0) end)
+            end
+            return indices
+        end
+
+        local freeIdxList = collectSparse(ddTracks.Free)
+        local freeTotal, freeDone, freeReady = #freeIdxList, 0, {}
+        for _, i in ipairs(freeIdxList) do
+            local t = ddTracks.Free[i]
+            if claims["Free" .. i] then
+                freeDone = freeDone + 1
+            elseif xp >= (tonumber(t.need) or 1e18) then
+                table.insert(freeReady, i)
+            end
+        end
+
+        local premReady = {}
+        if hasPrem then
+            for _, i in ipairs(collectSparse(ddTracks.Premium)) do
+                local t = ddTracks.Premium[i]
+                if not claims["Premium" .. i] and xp >= (tonumber(t.need) or 1e18) then
+                    table.insert(premReady, i)
+                end
+            end
+        end
+
+        if (Config.AutoClaimDoomPass or forceAll) and DoomsdayActionRF then
+            for _, i in ipairs(freeReady) do
+                if not isAlive() then break end
+                local okC, _, okFlag = pcall(DoomsdayActionRF.InvokeServer, DoomsdayActionRF, "Claim", i, "Free")
+                if okC and okFlag ~= false then
+                    claimedNow = claimedNow + 1
+                    freeDone = freeDone + 1
+                end
+                task.wait(0.08)
+            end
+            for _, i in ipairs(premReady) do
+                if not isAlive() then break end
+                local okC, _, okFlag = pcall(DoomsdayActionRF.InvokeServer, DoomsdayActionRF, "Claim", i, "Premium")
+                if okC and okFlag ~= false then
+                    claimedNow = claimedNow + 1
+                end
+                task.wait(0.08)
+            end
+        end
+
+        local doomPending = #freeReady + #premReady
+        rc.doomReady = doomPending
+        rc.doomText = string.format("Doomsday Pass: %d/%d claimed · Ready: %d (%s XP%s)", freeDone, freeTotal, doomPending, formatNum(xp), hasPrem and " · Prem" or "")
+
+        local bossIdxList = collectSparse(ddTracks.Boss)
+        local bossTotal, bossDone, bossReady = #bossIdxList, 0, {}
+        for _, i in ipairs(bossIdxList) do
+            local t = ddTracks.Boss[i]
+            if claims["Boss" .. i] then
+                bossDone = bossDone + 1
+            elseif bossDmg >= (tonumber(t.need) or 1e18) then
+                table.insert(bossReady, i)
+            end
+        end
+
+        if (Config.AutoClaimBossPass or forceAll) and DoomsdayActionRF then
+            for _, i in ipairs(bossReady) do
+                if not isAlive() then break end
+                local okC, _, okFlag = pcall(DoomsdayActionRF.InvokeServer, DoomsdayActionRF, "Claim", i, "Boss")
+                if okC and okFlag ~= false then
+                    claimedNow = claimedNow + 1
+                    bossDone = bossDone + 1
+                end
+                task.wait(0.08)
+            end
+        end
+
+        rc.bossReady = #bossReady
+        rc.bossText = string.format("Boss Event: %d/%d claimed · Ready: %d (%s dmg)", bossDone, bossTotal, #bossReady, formatNum(bossDmg))
+    else
+        rc.doomReady, rc.bossReady = 0, 0
+        rc.doomText = "Doomsday Pass: unavailable"
+        rc.bossText = "Boss Event: unavailable"
+    end
+
+    -- 2. Season / Christmas 2026 Pass (never calls buggy GetTier!)
+    local spData = (type(data.SeasonPass) == "table") and data.SeasonPass or nil
+    local spName = spData and spData.Pass and spData.Pass.Name
+    local spDef = (spName and type(SeasonPassesModule) == "table") and SeasonPassesModule[spName] or nil
+    if spData and spDef and type(spDef.Tiers) == "table" then
+        local spXP = tonumber(spData.XP) or 0
+        local spPrem = (spData.Pass and spData.Pass.Premium == true)
+        local cFree = (type(spData.ClaimedTiers) == "table") and spData.ClaimedTiers or {}
+        local cPrem = (type(spData.ClaimedPremiumTiers) == "table") and spData.ClaimedPremiumTiers or {}
+
+        local function isTierClaimed(tbl, idx)
+            return tbl[idx] == true or tbl[tostring(idx)] == true or table.find(tbl, idx) ~= nil
+        end
+
+        local spFreeReady, spPremReady = {}, {}
+        for i, t in ipairs(spDef.Tiers.Free or {}) do
+            local req = tonumber(t.XPThreshold) or 1e18
+            if spXP >= req and not isTierClaimed(cFree, i) then
+                table.insert(spFreeReady, i)
+            end
+        end
+        if spPrem then
+            for i, t in ipairs(spDef.Tiers.Premium or {}) do
+                local req = tonumber(t.XPThreshold) or 1e18
+                if spXP >= req and not isTierClaimed(cPrem, i) then
+                    table.insert(spPremReady, i)
+                end
+            end
+        end
+
+        if (Config.AutoClaimSeasonPass or forceAll) and ClaimTiersRF and (#spFreeReady > 0 or #spPremReady > 0) then
+            local okC = pcall(ClaimTiersRF.InvokeServer, ClaimTiersRF, spFreeReady, spPremReady)
+            if okC then
+                claimedNow = claimedNow + #spFreeReady + #spPremReady
+            end
+        end
+
+        local spPending = #spFreeReady + #spPremReady
+        rc.seasonReady = spPending
+        rc.seasonText = string.format("Season Pass (%s): %s XP · Ready: %d", tostring(spName), formatNum(spXP), spPending)
+    else
+        rc.seasonReady = 0
+        rc.seasonText = "Season Pass: none active"
+    end
+
+    -- 3. Regular Quests & Season Pass Challenges
+    local qReadyList, chReadyList = {}, {}
+    if type(data.Quests) == "table" then
+        for qName, qv in pairs(data.Quests) do
+            if type(qv) == "table" and not qv.Claimed and (tonumber(qv.Progress) or 0) >= (tonumber(qv.MaxProgress) or 1e18) then
+                table.insert(qReadyList, qName)
+            end
+        end
+    end
+    if type(data.Challenges) == "table" and type(data.Challenges.Dict) == "table" and type(ChallengesIndexModule) == "table" then
+        for chId, cv in pairs(data.Challenges.Dict) do
+            if type(cv) == "table" and not cv.Claimed then
+                local def = ChallengesIndexModule[chId]
+                local need = def and tonumber(def.Amount) or 1e18
+                if (tonumber(cv.Progress) or 0) >= need then
+                    table.insert(chReadyList, chId)
+                end
+            end
+        end
+    end
+
+    if Config.AutoClaimQuests or forceAll then
+        if ClaimQuestRF then
+            for _, qName in ipairs(qReadyList) do
+                if not isAlive() then break end
+                local okC = pcall(ClaimQuestRF.InvokeServer, ClaimQuestRF, qName)
+                if okC then claimedNow = claimedNow + 1 end
+                task.wait(0.08)
+            end
+        end
+        if ClaimChallengeRF then
+            for _, chId in ipairs(chReadyList) do
+                if not isAlive() then break end
+                local okC = pcall(ClaimChallengeRF.InvokeServer, ClaimChallengeRF, chId)
+                if okC then claimedNow = claimedNow + 1 end
+                task.wait(0.08)
+            end
+        end
+    end
+
+    rc.questReady = #qReadyList + #chReadyList
+    rc.questText = string.format("Quests / Challenges: %d ready (%dQ · %dC)", rc.questReady, #qReadyList, #chReadyList)
+
+    if claimedNow > 0 then
+        Hub.SessionRewardsClaimed = Hub.SessionRewardsClaimed + claimedNow
+        addLog(string.format("Auto-claimed %d reward(s)!", claimedNow))
+    elseif forceAll then
+        addLog("No unclaimed ready rewards found.")
+    end
+
+    Hub.UIDirty = true
+    Hub.RewardsBusy = false
+end
+
+-- ==================== TAB 6: CONFIGS & LOGS ====================
 local ConfigsPage = UI.Pages.Configs
 
 local AcctCard = createCard(ConfigsPage, "Account")
@@ -5149,6 +5474,15 @@ function UI.RefreshAll()
         AutoSellStatusLbl.TextColor3 = Config.AutoSellEnabled and C.Amber or C.Sub
     end
 
+    if RewardDoomLbl then
+        local rc = Hub.RewardsCache
+        RewardDoomLbl.Text = "  " .. rc.doomText
+        RewardBossLbl.Text = "  " .. rc.bossText
+        RewardSeasonLbl.Text = "  " .. rc.seasonText
+        RewardQuestLbl.Text = "  " .. rc.questText
+        RewardTotalLbl.Text = string.format("  Session Claimed: %d", Hub.SessionRewardsClaimed or 0)
+    end
+
     LogBox.Text = table.concat(Hub.Logs, "\n")
     if #Hub.Logs > 0 then
         FooterLabel.Text = Hub.Logs[#Hub.Logs]
@@ -5350,6 +5684,14 @@ spawnTracked(function()
         end
 
         pcall(runAutoSellScan)
+
+        if Hub.RewardsClaimAllReq then
+            Hub.RewardsClaimAllReq = false
+            if Hub.ScanAndClaimRewards then pcall(Hub.ScanAndClaimRewards, true) end
+        elseif (os.clock() - (Hub.LastRewardsCheckAt or 0)) >= 5.0 then
+            Hub.LastRewardsCheckAt = os.clock()
+            if Hub.ScanAndClaimRewards then pcall(Hub.ScanAndClaimRewards, false) end
+        end
 
         if (os.clock() - lastModeSync) >= 30 then
             lastModeSync = os.clock()
