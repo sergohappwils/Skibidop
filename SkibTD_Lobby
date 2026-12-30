@@ -302,7 +302,7 @@ local SeasonPassesModule, ChallengesIndexModule
 local ClaimTiersRF, ClaimQuestRF, ClaimChallengeRF
 local CrateService, OpenCrateRF, CrateOpenedRE
 local TraitService, RollTraitRF, SetIgnoredRF, ClientReceivedRollRE
-local UnitMethodsService, SellUnitRF
+local UnitMethodsService, SellUnitRF, SellUnitsRF
 local GameQueueService, ListenForMenuInputRE, CampaignClassicService, FetchActsAccessRF
 local lastDepsScanAt = 0
 
@@ -313,7 +313,7 @@ local function resolveDeps(maxWaitSec)
             and CampaignConfigsModule and GenericMapConfigsModule and DifficultyConfigsModule and RarityConfigsModule
             and (OpenCrateRF or CrateService) and CrateOpenedRE
             and (RollTraitRF or TraitService) and ClientReceivedRollRE
-            and (SellUnitRF or UnitMethodsService)
+            and (SellUnitsRF or SellUnitRF or UnitMethodsService)
             and (ListenForMenuInputRE or GameQueueService)
             and (FetchActsAccessRF or CampaignClassicService)
             and DoomsdayModule and ItemConfigsModule and DoomsdayActionRF
@@ -413,7 +413,7 @@ local function resolveDeps(maxWaitSec)
                 if okC and csvc then CampaignClassicService = csvc end
             end
         end
-        if (not OpenCrateRF or not CrateOpenedRE or not RollTraitRF or not SetIgnoredRF or not ClientReceivedRollRE or not SellUnitRF or not ListenForMenuInputRE or not FetchActsAccessRF or not ClaimTiersRF or not ClaimQuestRF or not ClaimChallengeRF) and pkgs and pkgs:FindFirstChild("_Index") then
+        if (not OpenCrateRF or not CrateOpenedRE or not RollTraitRF or not SetIgnoredRF or not ClientReceivedRollRE or not SellUnitRF or not SellUnitsRF or not ListenForMenuInputRE or not FetchActsAccessRF or not ClaimTiersRF or not ClaimQuestRF or not ClaimChallengeRF) and pkgs and pkgs:FindFirstChild("_Index") then
             for _, d in ipairs(pkgs._Index:GetDescendants()) do
                 if d.Name == "CrateService" and d:IsA("Folder") then
                     local rf = d:FindFirstChild("RF")
@@ -434,6 +434,7 @@ local function resolveDeps(maxWaitSec)
                     local rf = d:FindFirstChild("RF")
                     if rf then
                         SellUnitRF = SellUnitRF or rf:FindFirstChild("SellUnit")
+                        SellUnitsRF = SellUnitsRF or rf:FindFirstChild("SellUnits")
                     end
                 elseif d.Name == "GameQueueService" and d:IsA("Folder") then
                     local re = d:FindFirstChild("RE")
@@ -536,6 +537,19 @@ local Hub = {
     AutoSellAttempted = {},
     AutoSellBusy = false,
     SessionAutoSold = 0,
+    SellDirty = true,
+    SellForceRefresh = false,
+    SellUnitsCache = {},
+    SellSelectedKeys = {},
+    SellSearch = "",
+    SellConfirmArmed = false,
+    SellConfirmUntil = 0,
+    SellConfirmSnapshotCount = 0,
+    SellActionReq = false,
+    SellBusy = false,
+    SellStatusMsg = "Tap tower stack(s) to highlight, then Sell All",
+    SellStatusCol = "sub",
+    SessionManualSold = 0,
     RewardsBusy = false,
     RewardsClaimAllReq = false,
     SessionRewardsClaimed = 0,
@@ -2457,6 +2471,254 @@ end
 
 rebuildAutoSellRarityCatalog()
 
+-- ==================== MANUAL STACKED SELL (BEST RARITY TOP -> WORST BOTTOM) ====================
+local lastSellUnitSig = ""
+
+local function setSellStatus(msg, colKey)
+    Hub.SellStatusMsg = tostring(msg or "")
+    Hub.SellStatusCol = colKey or "sub"
+    Hub.UIDirty = true
+end
+
+local function getRarityDisplayName(rKey)
+    if type(RarityConfigsModule) == "table" and type(RarityConfigsModule[rKey]) == "table" then
+        local nm = RarityConfigsModule[rKey].Name
+        if type(nm) == "string" and nm ~= "" and nm ~= "???" then
+            return nm
+        end
+    end
+    return tostring(rKey or "Unknown")
+end
+
+local function getSelectedSellTotals()
+    local stacks, sellable, equipped, locked, total = 0, 0, 0, 0, 0
+    for _, g in ipairs(Hub.SellUnitsCache) do
+        if Hub.SellSelectedKeys[g.name] == true then
+            stacks = stacks + 1
+            total = total + g.count
+            sellable = sellable + g.sellableCount
+            equipped = equipped + g.equippedCount
+            locked = locked + g.lockedCount
+        end
+    end
+    return stacks, sellable, equipped, locked, total
+end
+
+local function refreshSellUnitsCache(force)
+    local data = getReplicaData()
+    local unitsTbl = data and data.Units
+    if type(unitsTbl) ~= "table" then
+        return
+    end
+
+    local groups = {}
+    local list = {}
+    for uid, u in pairs(unitsTbl) do
+        if type(uid) == "string" and type(u) == "table" then
+            local rawName = tostring(u.Name or "Unknown")
+            local eq = (tonumber(u.Equipped) or 0) > 0
+            local lk = (u.Locked == true)
+            local g = groups[rawName]
+            if not g then
+                local rKey = getUnitRarity(rawName)
+                g = {
+                    name = rawName,
+                    displayName = getUnitDisplayName(rawName),
+                    rarity = rKey,
+                    rarityLabel = getRarityDisplayName(rKey),
+                    rarityOrder = UNIT_RARITY_ORDER[rKey] or 0,
+                    rarityColor = UNIT_RARITY_COLOR[rKey] or Color3.fromRGB(160, 170, 188),
+                    count = 0,
+                    sellableCount = 0,
+                    equippedCount = 0,
+                    lockedCount = 0,
+                    uuids = {},
+                    sellableUuids = {},
+                }
+                groups[rawName] = g
+                table.insert(list, g)
+            end
+            g.count = g.count + 1
+            table.insert(g.uuids, uid)
+            if eq then
+                g.equippedCount = g.equippedCount + 1
+            end
+            if lk then
+                g.lockedCount = g.lockedCount + 1
+            end
+            if not eq and not lk then
+                g.sellableCount = g.sellableCount + 1
+                table.insert(g.sellableUuids, uid)
+            end
+        end
+    end
+
+    -- Priority: highest rarity at TOP -> lowest rarity at BOTTOM
+    table.sort(list, function(a, b)
+        if a.rarityOrder ~= b.rarityOrder then
+            return a.rarityOrder > b.rarityOrder
+        end
+        local an, bn = a.displayName:lower(), b.displayName:lower()
+        if an ~= bn then
+            return an < bn
+        end
+        return a.count > b.count
+    end)
+
+    -- Drop selection entries for units no longer owned
+    for selName in pairs(Hub.SellSelectedKeys) do
+        if not groups[selName] then
+            Hub.SellSelectedKeys[selName] = nil
+        end
+    end
+
+    local sigParts = {}
+    for _, g in ipairs(list) do
+        table.insert(sigParts, g.name .. ":" .. tostring(g.count) .. ":" .. tostring(g.sellableCount) .. ":" .. tostring(g.equippedCount) .. ":" .. tostring(g.lockedCount))
+    end
+    local sig = table.concat(sigParts, "|")
+
+    Hub.SellUnitsCache = list
+    if force or sig ~= lastSellUnitSig then
+        lastSellUnitSig = sig
+        Hub.SellDirty = true
+        Hub.UIDirty = true
+    end
+end
+
+local function executeManualSellSelected()
+    if Hub.SellBusy then return end
+    Hub.SellBusy = true
+    Hub.SellConfirmArmed = false
+    Hub.SellConfirmUntil = 0
+    Hub.SellConfirmSnapshotCount = 0
+
+    resolveDeps(0)
+    local data = getReplicaData()
+    local unitsTbl = data and data.Units
+    if type(unitsTbl) ~= "table" then
+        setSellStatus("Inventory data not ready.", "red")
+        Hub.SellBusy = false
+        return
+    end
+    if not SellUnitsRF and not SellUnitRF and not UnitMethodsService then
+        setSellStatus("Sell remote not found.", "red")
+        Hub.SellBusy = false
+        return
+    end
+
+    -- Re-verify every UUID right before selling; NEVER touch unselected, equipped, or locked units!
+    local sellUuids = {}
+    local skippedEq, skippedLk, stackNames = 0, 0, {}
+    local seenNames = {}
+    for uid, u in pairs(unitsTbl) do
+        if type(uid) == "string" and type(u) == "table" then
+            local rawName = tostring(u.Name or "Unknown")
+            if Hub.SellSelectedKeys[rawName] == true then
+                local eq = (tonumber(u.Equipped) or 0) > 0
+                local lk = (u.Locked == true)
+                if eq then
+                    skippedEq = skippedEq + 1
+                elseif lk then
+                    skippedLk = skippedLk + 1
+                else
+                    table.insert(sellUuids, uid)
+                    if not seenNames[rawName] then
+                        seenNames[rawName] = true
+                        table.insert(stackNames, getUnitDisplayName(rawName))
+                    end
+                end
+            end
+        end
+    end
+
+    if #sellUuids == 0 then
+        setSellStatus("No sellable units in selection (equipped/locked skipped).", "amber")
+        Hub.SellBusy = false
+        return
+    end
+
+    local labelNames = (#stackNames <= 2) and table.concat(stackNames, ", ") or (tostring(#stackNames) .. " stacks")
+    setSellStatus(string.format("Selling %d unit(s) (%s)...", #sellUuids, labelNames), "amber")
+    addLog(string.format("Manual sell started: %d unit(s) from %s (skip eq:%d lk:%d)", #sellUuids, labelNames, skippedEq, skippedLk))
+
+    local soldCount = 0
+    local batchOk = false
+    if SellUnitsRF or (UnitMethodsService and type(UnitMethodsService.SellUnits) == "function") then
+        local chunkSize = 50
+        batchOk = true
+        for i = 1, #sellUuids, chunkSize do
+            if not isAlive() then break end
+            local chunk = {}
+            for j = i, math.min(#sellUuids, i + chunkSize - 1) do
+                table.insert(chunk, sellUuids[j])
+            end
+            local ok, res = pcall(function()
+                if SellUnitsRF and SellUnitsRF:IsA("RemoteFunction") then
+                    return SellUnitsRF:InvokeServer(chunk)
+                else
+                    return UnitMethodsService:SellUnits(chunk)
+                end
+            end)
+            if ok and res ~= false then
+                soldCount = soldCount + #chunk
+            else
+                batchOk = false
+                addLog("SellUnits batch error: " .. tostring(res))
+                break
+            end
+            if i + chunkSize <= #sellUuids then
+                task.wait(0.1)
+            end
+        end
+    end
+
+    -- Fallback to single SellUnit if batch remote wasn't available or failed
+    if not batchOk and soldCount == 0 and (SellUnitRF or (UnitMethodsService and type(UnitMethodsService.SellUnit) == "function")) then
+        for _, uid in ipairs(sellUuids) do
+            if not isAlive() then break end
+            local uNow = data.Units and data.Units[uid]
+            if type(uNow) == "table" and Hub.SellSelectedKeys[tostring(uNow.Name or "Unknown")] == true
+                and (tonumber(uNow.Equipped) or 0) == 0 and uNow.Locked ~= true then
+                local ok, res = pcall(function()
+                    if SellUnitRF and SellUnitRF:IsA("RemoteFunction") then
+                        return SellUnitRF:InvokeServer(uid)
+                    else
+                        return UnitMethodsService:SellUnit(uid)
+                    end
+                end)
+                if ok and res ~= false then
+                    soldCount = soldCount + 1
+                end
+                task.wait(0.05)
+            end
+        end
+    end
+
+    -- Also mark sold ids so auto-sell/protected counters stay tidy
+    if soldCount > 0 then
+        Hub.SessionManualSold = Hub.SessionManualSold + soldCount
+        table.clear(Hub.SellSelectedKeys)
+        local skipNote = ""
+        if skippedEq > 0 or skippedLk > 0 then
+            skipNote = string.format(" (skipped %d eq / %d lk)", skippedEq, skippedLk)
+        end
+        setSellStatus(string.format("Sold %d unit(s) from %s%s", soldCount, labelNames, skipNote), "green")
+        addLog(string.format("Sold %d unit(s): %s%s", soldCount, labelNames, skipNote))
+    else
+        setSellStatus("Sell failed — check Logs.", "red")
+        addLog("Manual sell failed (0 sold).")
+    end
+
+    task.wait(0.25)
+    pcall(refreshCurrencyCache)
+    pcall(refreshTraitUnitsCache, true)
+    pcall(refreshSellUnitsCache, true)
+    Hub.SellBusy = false
+    Hub.SellDirty = true
+    Hub.UIDirty = true
+end
+
 local function copyToClipboard(text)
     local fn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
     if type(fn) == "function" then
@@ -3008,7 +3270,7 @@ TabLine.BackgroundColor3 = C.Stroke
 TabLine.BorderSizePixel = 0
 TabLine.Parent = TabBar
 
-local TabNames = { "Summon", "Crates", "Traits", "Modes", "Rewards", "Configs" }
+local TabNames = { "Summon", "Crates", "Traits", "Modes", "Rewards", "Sell", "Configs" }
 local TabButtons, TabUnderlines = {}, {}
 
 local Body = Instance.new("Frame")
@@ -3035,7 +3297,7 @@ for i, name in ipairs(TabNames) do
     btn.Position = UDim2.new((i - 1) * w, 0, 0, 0)
     btn.BackgroundTransparency = 1
     btn.Font = Enum.Font.GothamSemibold
-    btn.TextSize = 10
+    btn.TextSize = 9
     btn.TextColor3 = C.Muted
     btn.Text = name
     btn.Parent = TabBar
@@ -5251,7 +5513,305 @@ function Hub.ScanAndClaimRewards(forceAll)
     Hub.RewardsBusy = false
 end
 
--- ==================== TAB 6: CONFIGS & LOGS ====================
+-- ==================== TAB 6: SELL (STACKED, BEST RARITY TOP) ====================
+local SellPage = UI.Pages.Sell
+
+local SellCtrlCard = createCard(SellPage, "Sell Selected Towers (2-Click Confirm)")
+
+local SellSummaryLbl = Instance.new("TextLabel")
+SellSummaryLbl.Size = UDim2.new(1, 0, 0, 22)
+SellSummaryLbl.BackgroundColor3 = C.Row
+SellSummaryLbl.Font = Enum.Font.GothamMedium
+SellSummaryLbl.TextSize = 11
+SellSummaryLbl.TextColor3 = C.Text
+SellSummaryLbl.TextXAlignment = Enum.TextXAlignment.Left
+SellSummaryLbl.TextTruncate = Enum.TextTruncate.AtEnd
+SellSummaryLbl.Text = "  Selected: 0 stacks · 0 sellable"
+SellSummaryLbl.Parent = SellCtrlCard
+addCorner(SellSummaryLbl, 5)
+addStroke(SellSummaryLbl, C.Stroke, 1)
+
+local SellStatusLbl = Instance.new("TextLabel")
+SellStatusLbl.Size = UDim2.new(1, 0, 0, 16)
+SellStatusLbl.BackgroundTransparency = 1
+SellStatusLbl.Font = Enum.Font.Gotham
+SellStatusLbl.TextSize = 10
+SellStatusLbl.TextColor3 = C.Sub
+SellStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+SellStatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+SellStatusLbl.Text = Hub.SellStatusMsg
+SellStatusLbl.Parent = SellCtrlCard
+
+local SellAllBtn = Instance.new("TextButton")
+SellAllBtn.Size = UDim2.new(1, 0, 0, 34)
+SellAllBtn.BackgroundColor3 = C.Row
+SellAllBtn.Font = Enum.Font.GothamBold
+SellAllBtn.TextSize = 12
+SellAllBtn.TextColor3 = C.Muted
+SellAllBtn.Text = "Select Tower(s) to Sell"
+SellAllBtn.AutoButtonColor = false
+SellAllBtn.Parent = SellCtrlCard
+addCorner(SellAllBtn, 6)
+local SellAllStroke = addStroke(SellAllBtn, C.Stroke, 1)
+
+local SellUtilRow = Instance.new("Frame")
+SellUtilRow.Size = UDim2.new(1, 0, 0, 26)
+SellUtilRow.BackgroundTransparency = 1
+SellUtilRow.Parent = SellCtrlCard
+
+local SellRefreshBtn = Instance.new("TextButton")
+SellRefreshBtn.Size = UDim2.new(0.5, -3, 1, 0)
+SellRefreshBtn.BackgroundColor3 = C.Row
+SellRefreshBtn.Font = Enum.Font.GothamBold
+SellRefreshBtn.TextSize = 11
+SellRefreshBtn.TextColor3 = C.Text
+SellRefreshBtn.Text = "Refresh List"
+SellRefreshBtn.Parent = SellUtilRow
+addCorner(SellRefreshBtn, 6)
+addStroke(SellRefreshBtn, C.Stroke, 1)
+
+local SellClearBtn = Instance.new("TextButton")
+SellClearBtn.Size = UDim2.new(0.5, -3, 1, 0)
+SellClearBtn.Position = UDim2.new(0.5, 3, 0, 0)
+SellClearBtn.BackgroundColor3 = C.Row
+SellClearBtn.Font = Enum.Font.GothamBold
+SellClearBtn.TextSize = 11
+SellClearBtn.TextColor3 = C.Sub
+SellClearBtn.Text = "Clear Selected"
+SellClearBtn.Parent = SellUtilRow
+addCorner(SellClearBtn, 6)
+addStroke(SellClearBtn, C.Stroke, 1)
+
+local function disarmSellConfirm()
+    Hub.SellConfirmArmed = false
+    Hub.SellConfirmUntil = 0
+    Hub.SellConfirmSnapshotCount = 0
+end
+
+local function paintSellControls()
+    local stacks, sellable, equipped, locked = getSelectedSellTotals()
+    if Hub.SellConfirmArmed and (os.clock() >= Hub.SellConfirmUntil or sellable ~= Hub.SellConfirmSnapshotCount or sellable <= 0) then
+        disarmSellConfirm()
+    end
+
+    local skipParts = {}
+    if equipped > 0 then table.insert(skipParts, tostring(equipped) .. " eq") end
+    if locked > 0 then table.insert(skipParts, tostring(locked) .. " lock") end
+    local skipTxt = (#skipParts > 0) and (" · skip " .. table.concat(skipParts, "/")) or ""
+    SellSummaryLbl.Text = string.format("  Selected: %d stack(s) · %d sellable%s  |  Sold: %d", stacks, sellable, skipTxt, Hub.SessionManualSold or 0)
+
+    local colMap = { green = C.Green, amber = C.Amber, red = C.Red, sub = C.Sub }
+    SellStatusLbl.Text = Hub.SellStatusMsg
+    SellStatusLbl.TextColor3 = colMap[Hub.SellStatusCol] or C.Sub
+
+    if Hub.SellBusy then
+        SellAllBtn.Text = "Selling..."
+        SellAllBtn.BackgroundColor3 = Color3.fromRGB(92, 62, 22)
+        SellAllBtn.TextColor3 = Color3.fromRGB(255, 225, 160)
+        SellAllStroke.Color = C.Amber
+    elseif sellable <= 0 then
+        SellAllBtn.Text = (stacks > 0) and "No Sellable Units (Eq / Locked)" or "Select Tower(s) to Sell"
+        SellAllBtn.BackgroundColor3 = C.Row
+        SellAllBtn.TextColor3 = C.Muted
+        SellAllStroke.Color = C.Stroke
+    elseif Hub.SellConfirmArmed then
+        local rem = math.max(1, math.ceil(Hub.SellConfirmUntil - os.clock()))
+        SellAllBtn.Text = string.format("CONFIRM SELL ALL %d unit(s)? (%ds)", sellable, rem)
+        SellAllBtn.BackgroundColor3 = Color3.fromRGB(168, 40, 48)
+        SellAllBtn.TextColor3 = Color3.new(1, 1, 1)
+        SellAllStroke.Color = C.Red
+    else
+        SellAllBtn.Text = string.format("Sell All Selected (%d unit(s))", sellable)
+        SellAllBtn.BackgroundColor3 = Color3.fromRGB(72, 28, 34)
+        SellAllBtn.TextColor3 = Color3.fromRGB(255, 200, 205)
+        SellAllStroke.Color = Color3.fromRGB(165, 62, 70)
+    end
+end
+
+trackConn(SellAllBtn.MouseButton1Click:Connect(function()
+    if Hub.SellBusy then return end
+    local stacks, sellable = getSelectedSellTotals()
+    if sellable <= 0 then
+        disarmSellConfirm()
+        setSellStatus((stacks > 0) and "Selected units are equipped or locked." or "Highlight at least one tower stack first.", "amber")
+        paintSellControls()
+        return
+    end
+    if Hub.SellConfirmArmed and os.clock() < Hub.SellConfirmUntil and Hub.SellConfirmSnapshotCount == sellable then
+        -- 2nd click confirmed -> queue background sell
+        disarmSellConfirm()
+        Hub.SellActionReq = true
+        paintSellControls()
+    else
+        -- 1st click -> arm confirmation for 5 seconds
+        Hub.SellConfirmArmed = true
+        Hub.SellConfirmUntil = os.clock() + 5.0
+        Hub.SellConfirmSnapshotCount = sellable
+        setSellStatus(string.format("Tap Sell All again within 5s to sell %d unit(s) (skips eq/locked).", sellable), "amber")
+        paintSellControls()
+    end
+end))
+
+trackConn(SellRefreshBtn.MouseButton1Click:Connect(function()
+    Hub.SellForceRefresh = true
+    setSellStatus("Refreshing owned towers...", "sub")
+end))
+
+trackConn(SellClearBtn.MouseButton1Click:Connect(function()
+    table.clear(Hub.SellSelectedKeys)
+    disarmSellConfirm()
+    setSellStatus("Selection cleared.", "sub")
+    Hub.SellDirty = true
+    Hub.UIDirty = true
+end))
+
+local SellListCard = createCard(SellPage, "Your Towers (Top = Best Rarity)")
+
+local SellSearchBox = Instance.new("TextBox")
+SellSearchBox.Size = UDim2.new(1, 0, 0, 26)
+SellSearchBox.BackgroundColor3 = C.Bg
+SellSearchBox.Font = Enum.Font.Gotham
+SellSearchBox.TextSize = 11
+SellSearchBox.TextColor3 = C.Text
+SellSearchBox.PlaceholderColor3 = C.Muted
+SellSearchBox.PlaceholderText = "Search tower name or rarity..."
+SellSearchBox.ClearTextOnFocus = false
+SellSearchBox.Text = ""
+SellSearchBox.Parent = SellListCard
+addCorner(SellSearchBox, 5)
+addStroke(SellSearchBox, C.Stroke, 1)
+
+local SellScroll = Instance.new("ScrollingFrame")
+SellScroll.Size = UDim2.new(1, 0, 0, 270)
+SellScroll.BackgroundColor3 = C.Bg
+SellScroll.BorderSizePixel = 0
+SellScroll.ScrollBarThickness = 4
+SellScroll.ScrollBarImageColor3 = C.Accent
+SellScroll.CanvasSize = UDim2.fromOffset(0, 0)
+SellScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+SellScroll.Parent = SellListCard
+addCorner(SellScroll, 6)
+addStroke(SellScroll, C.Stroke, 1)
+
+local sPad = Instance.new("UIPadding")
+sPad.PaddingTop = UDim.new(0, 4)
+sPad.PaddingBottom = UDim.new(0, 4)
+sPad.PaddingLeft = UDim.new(0, 4)
+sPad.PaddingRight = UDim.new(0, 4)
+sPad.Parent = SellScroll
+
+local sLay = Instance.new("UIListLayout")
+sLay.Padding = UDim.new(0, 3)
+sLay.SortOrder = Enum.SortOrder.LayoutOrder
+sLay.Parent = SellScroll
+
+local function refreshSellListUI()
+    for _, ch in ipairs(SellScroll:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    local q = Hub.SellSearch:lower()
+    local shown = 0
+
+    for _, g in ipairs(Hub.SellUnitsCache) do
+        local haystack = (g.displayName .. " " .. g.name .. " " .. g.rarityLabel .. " " .. g.rarity):lower()
+        if q == "" or haystack:find(q, 1, true) then
+            shown = shown + 1
+            local isSel = (Hub.SellSelectedKeys[g.name] == true)
+            local row = Instance.new("TextButton")
+            row.Name = "SellRow_" .. g.name
+            row.LayoutOrder = shown
+            row.Size = UDim2.new(1, -4, 0, 36)
+            row.BackgroundColor3 = isSel and Color3.fromRGB(76, 26, 36) or C.Row
+            row.Text = ""
+            row.AutoButtonColor = false
+            row.Parent = SellScroll
+            addCorner(row, 5)
+            addStroke(row, isSel and C.Red or C.Stroke, isSel and 1.5 or 1)
+
+            local bar = Instance.new("Frame")
+            bar.Size = UDim2.new(0, 4, 1, -8)
+            bar.Position = UDim2.fromOffset(4, 4)
+            bar.BackgroundColor3 = g.rarityColor
+            bar.BorderSizePixel = 0
+            bar.Parent = row
+            addCorner(bar, 2)
+
+            local nLbl = Instance.new("TextLabel")
+            nLbl.Size = UDim2.new(1, -76, 0, 16)
+            nLbl.Position = UDim2.fromOffset(14, 3)
+            nLbl.BackgroundTransparency = 1
+            nLbl.Font = Enum.Font.GothamBold
+            nLbl.TextSize = 11
+            nLbl.TextColor3 = isSel and Color3.new(1, 1, 1) or C.Text
+            nLbl.TextXAlignment = Enum.TextXAlignment.Left
+            nLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            nLbl.Text = g.displayName
+            nLbl.Parent = row
+
+            local metaParts = { g.rarityLabel }
+            if g.equippedCount > 0 then
+                table.insert(metaParts, "★ Eq:" .. tostring(g.equippedCount))
+            end
+            if g.lockedCount > 0 then
+                table.insert(metaParts, "Lock:" .. tostring(g.lockedCount))
+            end
+            local mLbl = Instance.new("TextLabel")
+            mLbl.Size = UDim2.new(1, -76, 0, 13)
+            mLbl.Position = UDim2.fromOffset(14, 19)
+            mLbl.BackgroundTransparency = 1
+            mLbl.Font = Enum.Font.GothamMedium
+            mLbl.TextSize = 9
+            mLbl.TextColor3 = g.rarityColor
+            mLbl.TextXAlignment = Enum.TextXAlignment.Left
+            mLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            mLbl.Text = table.concat(metaParts, "  ·  ")
+            mLbl.Parent = row
+
+            local cLbl = Instance.new("TextLabel")
+            cLbl.Size = UDim2.fromOffset(52, 20)
+            cLbl.Position = UDim2.new(1, -58, 0.5, -10)
+            cLbl.BackgroundColor3 = isSel and C.Red or C.Bg
+            cLbl.Font = Enum.Font.GothamBold
+            cLbl.TextSize = 10
+            cLbl.TextColor3 = isSel and Color3.new(1, 1, 1) or C.Accent
+            cLbl.Text = (g.sellableCount < g.count) and string.format("%d/%d", g.sellableCount, g.count) or ("x" .. tostring(g.count))
+            cLbl.Parent = row
+            addCorner(cLbl, 4)
+
+            trackConn(row.MouseButton1Click:Connect(function()
+                if Hub.SellBusy then return end
+                if Hub.SellSelectedKeys[g.name] then
+                    Hub.SellSelectedKeys[g.name] = nil
+                else
+                    Hub.SellSelectedKeys[g.name] = true
+                end
+                disarmSellConfirm()
+                local stacks, sellable = getSelectedSellTotals()
+                setSellStatus(string.format("%d stack(s) highlighted (%d sellable unit(s)).", stacks, sellable), stacks > 0 and "sub" or "sub")
+                Hub.SellDirty = true
+                Hub.UIDirty = true
+            end))
+        end
+    end
+
+    if shown == 0 then
+        local e = Instance.new("TextLabel")
+        e.Size = UDim2.new(1, 0, 0, 26)
+        e.BackgroundTransparency = 1
+        e.Font = Enum.Font.Gotham
+        e.TextSize = 11
+        e.TextColor3 = C.Muted
+        e.Text = (q == "") and "No towers loaded yet — tap Refresh List" or "No towers match filter"
+        e.Parent = SellScroll
+    end
+end
+
+trackConn(SellSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    Hub.SellSearch = SellSearchBox.Text
+    Hub.SellDirty = true
+end))
+
+-- ==================== TAB 7: CONFIGS & LOGS ====================
 local ConfigsPage = UI.Pages.Configs
 
 local AcctCard = createCard(ConfigsPage, "Account")
@@ -5483,6 +6043,10 @@ function UI.RefreshAll()
         RewardTotalLbl.Text = string.format("  Session Claimed: %d", Hub.SessionRewardsClaimed or 0)
     end
 
+    if SellAllBtn then
+        paintSellControls()
+    end
+
     LogBox.Text = table.concat(Hub.Logs, "\n")
     if #Hub.Logs > 0 then
         FooterLabel.Text = Hub.Logs[#Hub.Logs]
@@ -5512,6 +6076,12 @@ end
 function UI.RefreshAutoSell()
     if not isAlive() then return end
     refreshAutoSellUI()
+end
+
+function UI.RefreshSell()
+    if not isAlive() then return end
+    refreshSellListUI()
+    paintSellControls()
 end
 
 switchTab("Summon")
@@ -5613,6 +6183,10 @@ spawnTracked(function()
             Hub.AutoSellDirty = false
             pcall(UI.RefreshAutoSell)
         end
+        if Hub.SellDirty then
+            Hub.SellDirty = false
+            pcall(UI.RefreshSell)
+        end
         if Hub.UIDirty then
             Hub.UIDirty = false
             pcall(UI.RefreshAll)
@@ -5634,6 +6208,7 @@ spawnTracked(function()
     pcall(refreshModeAccessCache)
     pcall(refreshCurrencyCache)
     pcall(refreshTraitUnitsCache, true)
+    pcall(refreshSellUnitsCache, true)
     local entry = Hub.CrateByKey[Config.SelectedCrate]
     addLog(string.format("Ready (%s | %d crates | %d traits | %d modes | %d units protected)", ACCOUNT_NAME, #Hub.CrateCatalog, #Hub.TraitCatalog, #Hub.ModeCatalog, Hub.ProtectedUnitsCount))
     Hub.CratesDirty = true
@@ -5641,6 +6216,7 @@ spawnTracked(function()
     Hub.TraitUnitsDirty = true
     Hub.ModesDirty = true
     Hub.AutoSellDirty = true
+    Hub.SellDirty = true
     Hub.UIDirty = true
 
     if Config.AutoTP then
@@ -5675,6 +6251,7 @@ spawnTracked(function()
             if DoomsdayActionRF and not Hub.CrateByKey["Doom_Crate"] then pcall(rebuildCrateCatalog) end
             pcall(refreshCurrencyCache)
             pcall(refreshTraitUnitsCache, false)
+            pcall(refreshSellUnitsCache, false)
         end
 
         if Hub.AutoSellSnapshotReq then
@@ -5705,6 +6282,17 @@ spawnTracked(function()
             pcall(refreshModeAccessCache)
             setModeStatus(string.format("Refreshed %d mode(s) · %s", #Hub.ModeCatalog, formatModeSelectionSummary()), "sub")
             addLog("Refreshed gamemodes & stage unlocks.")
+        end
+
+        if Hub.SellForceRefresh then
+            Hub.SellForceRefresh = false
+            pcall(refreshSellUnitsCache, true)
+            setSellStatus(string.format("Refreshed: %d unique tower stack(s).", #Hub.SellUnitsCache), "sub")
+        end
+
+        if Hub.SellActionReq then
+            Hub.SellActionReq = false
+            pcall(executeManualSellSelected)
         end
 
         if Hub.ForceUnitRefresh then
