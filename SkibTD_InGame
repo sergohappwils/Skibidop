@@ -270,7 +270,7 @@ local function safeRequire(inst)
     return ok and mod or nil
 end
 
-local UnitsModule, AbilitiesModule, UIRendering, UnitRendering
+local UnitsModule, AbilitiesModule, UIRendering, UnitRendering, ClientBindablesModule
 local PlaceUnitRF, UpgradeUnitRF, DeleteUnitRF, ChangeTargetRF, UseAbilityRF
 local UnitPlacedRE, UnitUpgradedRE, UnitSoldRE, TargetChangedRE, AbilityUsedRE
 local ReturnLobbyRE
@@ -280,7 +280,7 @@ local lastDepsScanAt = 0
 local function resolveDeps(maxWaitSec)
     local now = os.clock()
     if (maxWaitSec or 0) <= 0 then
-        local allReady = UnitsModule and AbilitiesModule and UnitRendering
+        local allReady = UnitsModule and AbilitiesModule and UnitRendering and ClientBindablesModule
             and PlaceUnitRF and UpgradeUnitRF and DeleteUnitRF and ChangeTargetRF and UseAbilityRF
             and UnitPlacedRE and UnitUpgradedRE and UnitSoldRE and TargetChangedRE and AbilityUsedRE
             and ReturnLobbyRE
@@ -310,6 +310,9 @@ local function resolveDeps(maxWaitSec)
         end
         if not UnitRendering and src and src:FindFirstChild("Rendering") then
             UnitRendering = safeRequire(src.Rendering:FindFirstChild("UnitRendering"))
+        end
+        if not ClientBindablesModule and src then
+            ClientBindablesModule = safeRequire(src:FindFirstChild("ClientBindables"))
         end
 
         if pkgs and pkgs:FindFirstChild("_Index") then
@@ -357,8 +360,10 @@ local TIMING_MODES = {
 }
 
 local END_ACTIONS = { "Replay", "Next", "Leave", "None" }
-local SPEED_OPTIONS = { "Off", "1x", "1.5x", "2x" }
-local SPEED_TO_NUM = { ["1x"] = 1, ["1.5x"] = 1.5, ["2x"] = 2 }
+local SPEED_OPTIONS = { "Off", "1x", "1.5x", "2x", "3x" }
+local SPEED_TO_NUM = { ["1x"] = 1, ["1.5x"] = 1.5, ["2x"] = 2, ["3x"] = 3 }
+local REBUILD_LEVEL_MODES = { "Restore Exact Level", "Place Only" }
+local REBUILD_PRIORITIES = { "Highest Level", "Oldest First" }
 
 local Hub = {
     Alive = true,
@@ -381,6 +386,14 @@ local Hub = {
     StepIdToLevel = {},
     StepIdToUnitName = {},
     UIDToInfo = {},
+    UnitSnapshots = {},
+    RebuildQueue = {},
+    RebuildPending = {},
+    Rebuilding = false,
+    SessionRebuilds = 0,
+    ManualSellByUID = {},
+    ManualSellArmedAt = 0,
+    MacroSellingUID = {},
     RecentSoldEvents = {},
     AbilityCooldowns = {},
     GlobalAbilityCooldowns = {},
@@ -449,6 +462,11 @@ local Config = {
     AppendOnRecord = false,
     AllowNearbyFallback = false,
     SkipMissingUnits = false,
+    AutoRebuildKilled = true,
+    RebuildLevelMode = "Restore Exact Level",
+    RebuildPriority = "Highest Level",
+    RebuildCooldownSec = 3.0,
+    IgnoreEnemyKillsOnRecord = true,
     AutoReplay = true,
     EndAction = "Replay",
     EndDelaySec = 1.5,
@@ -470,8 +488,17 @@ local function loadConfig()
     if type(s.TimingMode) == "string" and table.find(TIMING_MODES, s.TimingMode) then
         Config.TimingMode = s.TimingMode
     end
-    for _, k in ipairs({ "AutoPlayMacro", "AppendOnRecord", "AllowNearbyFallback", "SkipMissingUnits", "AutoReplay", "AutoSkipWaves", "AutoAbilities", "SkipPositionalAbilities", "AntiAFK" }) do
+    for _, k in ipairs({ "AutoPlayMacro", "AppendOnRecord", "AllowNearbyFallback", "SkipMissingUnits", "AutoRebuildKilled", "IgnoreEnemyKillsOnRecord", "AutoReplay", "AutoSkipWaves", "AutoAbilities", "SkipPositionalAbilities", "AntiAFK" }) do
         if type(s[k]) == "boolean" then Config[k] = s[k] end
+    end
+    if type(s.RebuildLevelMode) == "string" and table.find(REBUILD_LEVEL_MODES, s.RebuildLevelMode) then
+        Config.RebuildLevelMode = s.RebuildLevelMode
+    end
+    if type(s.RebuildPriority) == "string" and table.find(REBUILD_PRIORITIES, s.RebuildPriority) then
+        Config.RebuildPriority = s.RebuildPriority
+    end
+    if type(s.RebuildCooldownSec) == "number" then
+        Config.RebuildCooldownSec = math.clamp(s.RebuildCooldownSec, 0.0, 15.0)
     end
     if type(s.EndAction) == "string" and table.find(END_ACTIONS, s.EndAction) then
         Config.EndAction = s.EndAction
@@ -910,6 +937,13 @@ local function startNewMacro(silent)
     table.clear(Hub.StepIdToLevel)
     table.clear(Hub.StepIdToUnitName)
     table.clear(Hub.SkippedSteps)
+    table.clear(Hub.UnitSnapshots)
+    table.clear(Hub.RebuildQueue)
+    table.clear(Hub.RebuildPending)
+    table.clear(Hub.ManualSellByUID)
+    table.clear(Hub.MacroSellingUID)
+    Hub.ManualSellArmedAt = 0
+    Hub.Rebuilding = false
     Hub.NextUnitId = 1
     Hub.MatchStartTime = nil
     Hub.LoadedMacroName = "unsaved"
@@ -1028,6 +1062,13 @@ local function loadMacro(name, silent)
     table.clear(Hub.StepIdToLevel)
     table.clear(Hub.StepIdToUnitName)
     table.clear(Hub.SkippedSteps)
+    table.clear(Hub.UnitSnapshots)
+    table.clear(Hub.RebuildQueue)
+    table.clear(Hub.RebuildPending)
+    table.clear(Hub.ManualSellByUID)
+    table.clear(Hub.MacroSellingUID)
+    Hub.ManualSellArmedAt = 0
+    Hub.Rebuilding = false
 
     local loadedSteps = {}
     for i, st in ipairs(dec.steps) do
@@ -1091,7 +1132,52 @@ end
 -- Disarm any leftover __namecall callback from an older session without installing a hook
 ENV.__SKIBTD_IG_NAMECALL_CB = nil
 
+local function clearRebuildState()
+    table.clear(Hub.UnitSnapshots)
+    table.clear(Hub.RebuildQueue)
+    table.clear(Hub.RebuildPending)
+    table.clear(Hub.ManualSellByUID)
+    table.clear(Hub.MacroSellingUID)
+    Hub.ManualSellArmedAt = 0
+    Hub.Rebuilding = false
+end
+
+local function removeStepFromRebuildQueue(stepId)
+    Hub.RebuildPending[stepId] = nil
+    for i = #Hub.RebuildQueue, 1, -1 do
+        if Hub.RebuildQueue[i] == stepId then
+            table.remove(Hub.RebuildQueue, i)
+        end
+    end
+end
+
+local function enqueueRebuild(stepId)
+    if not stepId or Hub.RebuildPending[stepId] then return end
+    local snap = Hub.UnitSnapshots[stepId]
+    if not snap or snap.intentionallySold then return end
+    Hub.RebuildPending[stepId] = true
+    table.insert(Hub.RebuildQueue, stepId)
+end
+
 local function bindUnitEvents()
+    -- Zero-hook manual sell detector: fires for ring button, UnitManagerGui Sell, AND hotkey X
+    if ClientBindablesModule and type(ClientBindablesModule) == "table" and ClientBindablesModule.SellButtonClicked and not Hub.BoundRemotes["SellButtonClicked"] then
+        local okB, connB = pcall(function()
+            return ClientBindablesModule.SellButtonClicked:Connect(function(soldUid)
+                if not isAlive() then return end
+                local now = os.clock()
+                Hub.ManualSellArmedAt = now
+                if soldUid ~= nil then
+                    Hub.ManualSellByUID[soldUid] = now
+                end
+            end)
+        end)
+        if okB then
+            Hub.BoundRemotes["SellButtonClicked"] = true
+            if connB then trackConn(connB) end
+        end
+    end
+
     if UnitPlacedRE and UnitPlacedRE:IsA("RemoteEvent") and not Hub.BoundRemotes[UnitPlacedRE] then
         Hub.BoundRemotes[UnitPlacedRE] = true
         trackConn(UnitPlacedRE.OnClientEvent:Connect(function(unitObj, unitIdArg)
@@ -1157,6 +1243,13 @@ local function bindUnitEvents()
             local stepId = Hub.UIDToStepId[uid]
             if stepId and newLvl then
                 Hub.StepIdToLevel[stepId] = newLvl
+                local snap = Hub.UnitSnapshots[stepId]
+                if snap and not Hub.Rebuilding and newLvl > (snap.level or 0) then
+                    snap.level = newLvl
+                    snap.restoreLevel = math.max(snap.restoreLevel or 1, newLvl)
+                elseif snap and newLvl > (snap.level or 0) then
+                    snap.level = newLvl
+                end
             end
             if Hub.Recording and not Hub.Playing and stepId and newLvl then
                 local info = Hub.UIDToInfo[uid]
@@ -1182,8 +1275,18 @@ local function bindUnitEvents()
         Hub.BoundRemotes[UnitSoldRE] = true
         trackConn(UnitSoldRE.OnClientEvent:Connect(function(uid)
             if not isAlive() then return end
+            local now = os.clock()
             local stepId = Hub.UIDToStepId[uid]
             local info = Hub.UIDToInfo[uid]
+            local snap = stepId and Hub.UnitSnapshots[stepId] or nil
+            local moneyAtSold = getMoney()
+
+            local isMacroSell = (Hub.MacroSellingUID[uid] ~= nil and (now - Hub.MacroSellingUID[uid]) <= 6.0)
+            local isManualSell = (Hub.ManualSellByUID[uid] ~= nil and (now - Hub.ManualSellByUID[uid]) <= 4.0)
+                or (not Hub.BoundRemotes["SellButtonClicked"] and (now - (Hub.ManualSellArmedAt or 0)) <= 2.5)
+            Hub.MacroSellingUID[uid] = nil
+            Hub.ManualSellByUID[uid] = nil
+
             Hub.UIDToInfo[uid] = nil
             Hub.AbilityCooldowns[uid] = nil
             Hub.UIDToStepId[uid] = nil
@@ -1191,15 +1294,47 @@ local function bindUnitEvents()
                 Hub.StepIdToUID[stepId] = nil
             end
 
+            -- Playback / post-playback Auto-Rebuild on enemy kill (never rebuild intentional sells or GameOver wipes!)
+            if Config.AutoRebuildKilled and not isMacroSell and not isManualSell and snap and not snap.intentionallySold and not Hub.Display.GameOver and Hub.Display.Wave >= 1 and not Hub.Recording then
+                local killStepId = stepId
+                local killSnap = snap
+                local killWave = Hub.Display.Wave
+                spawnTracked(function()
+                    task.wait(0.35)
+                    if not isAlive() or Hub.Recording or killSnap.intentionallySold then return end
+                    pcall(readWaveAndEndState)
+                    if Hub.Display.GameOver or Hub.Display.Wave < 1 then return end
+                    if Hub.StepIdToUID[killStepId] ~= nil then return end
+
+                    local tNow = os.clock()
+                    local diedFastAgain = (killSnap.lastDiedAt and killSnap.lastDiedAt > 0 and (tNow - killSnap.lastDiedAt) <= 12.0)
+                    killSnap.lastDiedAt = tNow
+                    killSnap.deathCount = (killSnap.deathCount or 0) + 1
+                    killSnap.restoreLevel = math.max(killSnap.restoreLevel or 1, killSnap.level or 1)
+                    if diedFastAgain and (tonumber(Config.RebuildCooldownSec) or 0) > 0 then
+                        local cd = tonumber(Config.RebuildCooldownSec) or 3.0
+                        killSnap.rebuildAfterAt = tNow + cd
+                        addLog(string.format("Killed: #%d %s (Lv%d) — anti-burn wait %.0fs", killStepId, killSnap.tower, killSnap.restoreLevel, cd))
+                    else
+                        killSnap.rebuildAfterAt = 0
+                        addLog(string.format("Killed: #%d %s (Lv%d, W%d) -> queued rebuild", killStepId, killSnap.tower, killSnap.restoreLevel, killWave))
+                    end
+                    enqueueRebuild(killStepId)
+                    Hub.UIDirty = true
+                end)
+                return
+            end
+
             if not (Hub.Recording and not Hub.Playing and stepId and not Hub.Display.GameOver and Hub.Display.Wave >= 1) then
                 return
             end
 
-            -- Zero-hook guard: wait briefly so GameOver UI updates and detect simultaneous server wipes
+            -- Recording: zero-hook guard against GameOver wipes, multi-unit wipes, AND enemy kills
             local sellWave = math.max(1, Hub.Display.Wave)
             local sellTime = math.floor(getMatchElapsed() * 100 + 0.5) / 100
             local sellTower = info and info.id or "?"
-            local now = os.clock()
+            local sellLvl = info and info.level or 1
+            local manualAtEvent = isManualSell
             table.insert(Hub.RecentSoldEvents, now)
 
             spawnTracked(function()
@@ -1220,6 +1355,13 @@ local function bindUnitEvents()
                 end
                 if burst >= 2 then
                     return -- Simultaneous multi-unit wipe
+                end
+                if Config.IgnoreEnemyKillsOnRecord and not manualAtEvent then
+                    local refunded = (not Hub.BoundRemotes["SellButtonClicked"]) and (getMoney() > moneyAtSold)
+                    if not refunded then
+                        addLog(string.format("Rec: Ignored enemy kill #%d %s (Lv%d, W%d)", stepId, sellTower, sellLvl, sellWave))
+                        return
+                    end
                 end
                 table.insert(Hub.MacroSteps, {
                     action = "Sell",
@@ -1507,12 +1649,22 @@ local function stopPlayback(reason)
     Hub.UIDirty = true
 end
 
+local processRebuildQueue
+
 local function waitForStep(step, token, requiredCash)
     local mode = Config.TimingMode
     local stepWave = tonumber(step.wave) or 1
     local stepTime = tonumber(step.time) or 0
 
     while isAlive() and Hub.Playing and Hub.PlayToken == token and not Hub.Display.GameOver do
+        -- Priority rebuild: pause forward waiting if an enemy killed one of our towers
+        if Config.AutoRebuildKilled and #Hub.RebuildQueue > 0 and not Hub.Rebuilding then
+            processRebuildQueue(token)
+            if not (isAlive() and Hub.Playing and Hub.PlayToken == token and not Hub.Display.GameOver) then
+                return false
+            end
+        end
+
         local curMoney = getMoney()
         local curWave = Hub.Display.Wave
         local curTime = getMatchElapsed()
@@ -1598,10 +1750,25 @@ local function execPlace(step, token)
 
         local placedUID = Hub.LastSpawnedUID or (okP and (type(resP) == "number" or type(resP) == "string") and resP)
         if placedUID then
+            local initLvl = Hub.LastSpawnedLevel or 1
             Hub.UIDToStepId[placedUID] = step.unit
             Hub.StepIdToUID[step.unit] = placedUID
-            Hub.StepIdToLevel[step.unit] = Hub.LastSpawnedLevel or 1
+            Hub.StepIdToLevel[step.unit] = initLvl
             Hub.StepIdToUnitName[step.unit] = uId
+            Hub.UIDToInfo[placedUID] = Hub.UIDToInfo[placedUID] or { id = uId, level = initLvl, slot = slot, pos = tryPos, rot = rot }
+            Hub.UnitSnapshots[step.unit] = {
+                stepId = step.unit,
+                tower = uId,
+                slot = slot,
+                step = step,
+                level = initLvl,
+                restoreLevel = initLvl,
+                targetModeChanges = 0,
+                intentionallySold = false,
+                lastDiedAt = 0,
+                rebuildAfterAt = 0,
+                deathCount = 0,
+            }
             addLog(string.format("Placed #%d %s (%s)", tonumber(step.unit) or 0, uId, tag))
             return true
         end
@@ -1610,8 +1777,191 @@ local function execPlace(step, token)
     return false, "Cancelled"
 end
 
+local function execRebuildOne(stepId, tokenOrNil)
+    local snap = Hub.UnitSnapshots[stepId]
+    if not snap or snap.intentionallySold or Hub.StepIdToUID[stepId] ~= nil then
+        removeStepFromRebuildQueue(stepId)
+        return true
+    end
+    if not PlaceUnitRF then return false end
+
+    local function stillAllowed()
+        if not isAlive() or not Config.AutoRebuildKilled or Hub.Display.GameOver or Hub.Recording then
+            return false
+        end
+        if snap.intentionallySold or Hub.StepIdToUID[stepId] ~= nil then
+            return false
+        end
+        if tokenOrNil and (not Hub.Playing or Hub.PlayToken ~= tokenOrNil) then
+            return false
+        end
+        return true
+    end
+
+    if (snap.rebuildAfterAt or 0) > os.clock() then
+        return false -- Still in anti-burn cooldown
+    end
+
+    local bySlot, byId = getHotbarMap()
+    local uId = snap.tower
+    local slot = byId[uId] or tonumber(snap.slot)
+    if not byId[uId] and bySlot[slot] then
+        uId = bySlot[slot]
+    end
+    if not uId or not byId[uId] then
+        removeStepFromRebuildQueue(stepId)
+        addLog("Rebuild skipped #" .. tostring(stepId) .. " (unit not equipped)")
+        return true
+    end
+
+    local basePos = resolveTargetPos(snap.step)
+    if not basePos then
+        removeStepFromRebuildQueue(stepId)
+        return false
+    end
+    local rot = tonumber(snap.step and snap.step.rot) or 0
+    local placeCost = getPlaceCost(uId)
+
+    -- 1. Wait for place cash (while respecting GameOver / cooldown / intentional sell)
+    while stillAllowed() and getMoney() < placeCost do
+        task.wait(0.15)
+    end
+    if not stillAllowed() then return false end
+
+    -- 2. Re-place at exact saved map-relative position (Nearby fallback if corpse/boss blocks)
+    local placedUID = nil
+    local attempts = 0
+    while stillAllowed() and not placedUID do
+        attempts = attempts + 1
+        local tryPos = basePos
+        if attempts > 2 and Config.AllowNearbyFallback then
+            local alt = findNearbyPlacePos(basePos)
+            if alt then tryPos = alt end
+        end
+        Hub.LastSpawnedUID = nil
+        Hub.ExpectingSpawn = true
+        Hub.ExpectingSpawnId = uId
+        Hub.ExpectingSpawnAt = os.clock()
+        local okP, resP = pcall(PlaceUnitRF.InvokeServer, PlaceUnitRF, uId, { Position = tryPos, Rotation = rot }, slot)
+        local dl = os.clock() + 0.75
+        while os.clock() < dl and not Hub.LastSpawnedUID and stillAllowed() do
+            task.wait(0.05)
+        end
+        Hub.ExpectingSpawn = false
+        placedUID = Hub.LastSpawnedUID or (okP and (type(resP) == "number" or type(resP) == "string") and resP)
+        if not placedUID then
+            if attempts >= 8 then
+                snap.rebuildAfterAt = os.clock() + 2.0
+                return false
+            end
+            task.wait(0.25)
+        end
+    end
+    if not placedUID then return false end
+
+    local initLvl = Hub.LastSpawnedLevel or 1
+    Hub.UIDToStepId[placedUID] = stepId
+    Hub.StepIdToUID[stepId] = placedUID
+    Hub.StepIdToLevel[stepId] = initLvl
+    Hub.StepIdToUnitName[stepId] = uId
+    Hub.UIDToInfo[placedUID] = Hub.UIDToInfo[placedUID] or { id = uId, level = initLvl, slot = slot, pos = basePos, rot = rot }
+    snap.level = initLvl
+    removeStepFromRebuildQueue(stepId)
+
+    -- Replay target mode changes if any
+    if ChangeTargetRF and (snap.targetModeChanges or 0) > 0 then
+        for _ = 1, snap.targetModeChanges do
+            if not isAlive() or Hub.StepIdToUID[stepId] ~= placedUID then break end
+            pcall(ChangeTargetRF.InvokeServer, ChangeTargetRF, placedUID)
+            task.wait(0.08)
+        end
+    end
+
+    -- 3. Upgrade straight back to its saved level (unless Place Only)
+    local targetLvl = (Config.RebuildLevelMode == "Restore Exact Level") and (snap.restoreLevel or 1) or initLvl
+    if UpgradeUnitRF and targetLvl > initLvl then
+        while isAlive() and Config.AutoRebuildKilled and not Hub.Display.GameOver and not Hub.Recording and not snap.intentionallySold do
+            if tokenOrNil and (not Hub.Playing or Hub.PlayToken ~= tokenOrNil) then break end
+            if Hub.StepIdToUID[stepId] ~= placedUID then break end -- Died again mid-upgrade; keep snap.restoreLevel intact!
+            local curLvl = Hub.StepIdToLevel[stepId] or initLvl
+            if curLvl >= targetLvl then break end
+            local upCost = getUpgradeCost(uId, curLvl)
+            if not upCost then break end
+            if getMoney() < upCost then
+                task.wait(0.15)
+                continue
+            end
+            local before = curLvl
+            pcall(UpgradeUnitRF.InvokeServer, UpgradeUnitRF, placedUID)
+            local dl = os.clock() + 0.65
+            while os.clock() < dl and isAlive() and Hub.StepIdToUID[stepId] == placedUID do
+                if (Hub.StepIdToLevel[stepId] or before) > before then break end
+                task.wait(0.05)
+            end
+        end
+    end
+
+    Hub.SessionRebuilds = (Hub.SessionRebuilds or 0) + 1
+    addLog(string.format("Rebuilt #%d %s -> Lv%d (total: %d)", stepId, uId, Hub.StepIdToLevel[stepId] or initLvl, Hub.SessionRebuilds))
+    Hub.UIDirty = true
+    return true
+end
+
+processRebuildQueue = function(tokenOrNil)
+    if Hub.Rebuilding or not Config.AutoRebuildKilled or Hub.Display.GameOver or Hub.Recording then
+        return
+    end
+    if #Hub.RebuildQueue == 0 then return end
+    Hub.Rebuilding = true
+    local okQ, errQ = pcall(function()
+        while isAlive() and Config.AutoRebuildKilled and not Hub.Display.GameOver and not Hub.Recording and #Hub.RebuildQueue > 0 do
+            if tokenOrNil and (not Hub.Playing or Hub.PlayToken ~= tokenOrNil) then break end
+            table.sort(Hub.RebuildQueue, function(aId, bId)
+                local sa, sb = Hub.UnitSnapshots[aId], Hub.UnitSnapshots[bId]
+                if not sa or not sb then return (sa ~= nil) end
+                if Config.RebuildPriority == "Highest Level" then
+                    local la, lb = sa.restoreLevel or 1, sb.restoreLevel or 1
+                    if la ~= lb then return la > lb end
+                end
+                return (sa.lastDiedAt or 0) < (sb.lastDiedAt or 0)
+            end)
+            local picked = nil
+            local now = os.clock()
+            for _, sid in ipairs(Hub.RebuildQueue) do
+                local s = Hub.UnitSnapshots[sid]
+                if not s or s.intentionallySold or Hub.StepIdToUID[sid] ~= nil then
+                    removeStepFromRebuildQueue(sid)
+                elseif (s.rebuildAfterAt or 0) <= now then
+                    picked = sid
+                    break
+                end
+            end
+            if not picked then
+                break
+            end
+            local okOne = execRebuildOne(picked, tokenOrNil)
+            if not okOne then
+                break
+            end
+        end
+    end)
+    if not okQ then
+        addLog("Rebuild error: " .. tostring(errQ))
+    end
+    Hub.Rebuilding = false
+end
+
 local function execUpgrade(step, token)
     if Hub.SkippedSteps[step.unit] then return true end
+    -- If this unit was just killed and is waiting in RebuildQueue, rebuild it first!
+    if Hub.RebuildPending[step.unit] and Config.AutoRebuildKilled then
+        processRebuildQueue(token)
+        local dl = os.clock() + 4.0
+        while Hub.RebuildPending[step.unit] and isAlive() and Hub.Playing and Hub.PlayToken == token and not Hub.Display.GameOver and os.clock() < dl do
+            if not Hub.Rebuilding then processRebuildQueue(token) end
+            task.wait(0.2)
+        end
+    end
     local uid = Hub.StepIdToUID[step.unit]
     if not uid then
         addLog("Upgrade skipped (#" .. tostring(step.unit) .. " missing)")
@@ -1621,14 +1971,28 @@ local function execUpgrade(step, token)
 
     local uName = Hub.StepIdToUnitName[step.unit] or step.tower
     local targetLvl = tonumber(step.level) or ((Hub.StepIdToLevel[step.unit] or 1) + 1)
+    local snap = Hub.UnitSnapshots[step.unit]
 
     while isAlive() and Hub.Playing and Hub.PlayToken == token and not Hub.Display.GameOver do
+        uid = Hub.StepIdToUID[step.unit]
+        if not uid then
+            if Hub.RebuildPending[step.unit] and Config.AutoRebuildKilled then
+                processRebuildQueue(token)
+                uid = Hub.StepIdToUID[step.unit]
+            end
+            if not uid then return true end
+        end
         local curLvl = Hub.StepIdToLevel[step.unit] or 1
-        if curLvl >= targetLvl then return true end
+        if curLvl >= targetLvl then
+            if snap then snap.restoreLevel = math.max(snap.restoreLevel or 1, curLvl) end
+            return true
+        end
         local cost = getUpgradeCost(uName, curLvl)
         if not cost then return true end
         if not waitForStep(step, token, cost) then return false, "Cancelled" end
 
+        uid = Hub.StepIdToUID[step.unit]
+        if not uid then continue end
         local before = Hub.StepIdToLevel[step.unit] or curLvl
         pcall(UpgradeUnitRF.InvokeServer, UpgradeUnitRF, uid)
         local deadline = os.clock() + 0.65
@@ -1644,11 +2008,20 @@ end
 
 local function execSell(step, token)
     if Hub.SkippedSteps[step.unit] then return true end
+    local snap = Hub.UnitSnapshots[step.unit]
+    if snap then
+        snap.intentionallySold = true
+    end
+    removeStepFromRebuildQueue(step.unit)
+
     local uid = Hub.StepIdToUID[step.unit]
     if not uid then return true end
     if not DeleteUnitRF then return false, "DeleteUnit remote missing" end
     if not waitForStep(step, token, 0) then return false, "Cancelled" end
 
+    uid = Hub.StepIdToUID[step.unit]
+    if not uid then return true end
+    Hub.MacroSellingUID[uid] = os.clock()
     pcall(DeleteUnitRF.InvokeServer, DeleteUnitRF, uid)
     local deadline = os.clock() + 0.8
     while os.clock() < deadline and Hub.StepIdToUID[step.unit] ~= nil and isAlive() do
@@ -1665,7 +2038,13 @@ local function execTarget(step, token)
     local uid = Hub.StepIdToUID[step.unit]
     if not uid or not ChangeTargetRF then return true end
     if not waitForStep(step, token, 0) then return false, "Cancelled" end
+    uid = Hub.StepIdToUID[step.unit]
+    if not uid then return true end
     pcall(ChangeTargetRF.InvokeServer, ChangeTargetRF, uid)
+    local snap = Hub.UnitSnapshots[step.unit]
+    if snap then
+        snap.targetModeChanges = (snap.targetModeChanges or 0) + 1
+    end
     return true
 end
 
@@ -1684,6 +2063,8 @@ local function startPlayback()
     table.clear(Hub.UIDToStepId)
     table.clear(Hub.StepIdToLevel)
     table.clear(Hub.StepIdToUnitName)
+    clearRebuildState()
+    Hub.SessionRebuilds = 0
 
     addLog("Started playback (" .. tostring(#Hub.MacroSteps) .. " steps)")
     Hub.UIDirty = true
@@ -1697,6 +2078,12 @@ local function startPlayback()
         for i, step in ipairs(Hub.MacroSteps) do
             if not isAlive() or not Hub.Playing or Hub.PlayToken ~= myToken or Hub.Display.GameOver then
                 break
+            end
+            if Config.AutoRebuildKilled and #Hub.RebuildQueue > 0 and not Hub.Rebuilding then
+                processRebuildQueue(myToken)
+                if not isAlive() or not Hub.Playing or Hub.PlayToken ~= myToken or Hub.Display.GameOver then
+                    break
+                end
             end
             Hub.CurrentStepIndex = i
             Hub.StepsDirty = true
@@ -1875,21 +2262,21 @@ local function clickReplayOrLeave()
 end
 
 local function findSpeedButton(mgm, wanted)
-    local idx = (wanted == 1 and 1) or (wanted == 1.5 and 2) or (wanted == 2 and 3)
-    if not idx then return nil end
+    local idx = (wanted == 1 and 1) or (wanted == 1.5 and 2) or (wanted == 2 and 3) or (wanted == 3 and 4)
+    if not idx then return nil, nil end
 
-    local wantedTxt = (wanted == 1 and "x1") or (wanted == 1.5 and "x1.5") or "x2"
+    local wantedTxt = (wanted == 1 and "x1") or (wanted == 1.5 and "x1.5") or (wanted == 2 and "x2") or "x3"
     local gsb = mgm:FindFirstChild("GameSpeedButtons", true)
     if gsb then
         local slot = gsb:FindFirstChild("Slot" .. tostring(idx))
         local btn = slot and (slot:FindFirstChild("SpeedButton") or slot:FindFirstChildWhichIsA("GuiButton", true))
-        if btn then return btn end
+        if btn then return btn, slot end
         for _, ch in ipairs(gsb:GetChildren()) do
             local b = ch:IsA("GuiButton") and ch or ch:FindFirstChildWhichIsA("GuiButton", true)
             if b then
                 local lbl = b:FindFirstChild("TextLabel", true)
                 if lbl and lbl:IsA("TextLabel") and lbl.Text:gsub("%s+", ""):lower() == wantedTxt then
-                    return b
+                    return b, ch
                 end
             end
         end
@@ -1897,9 +2284,22 @@ local function findSpeedButton(mgm, wanted)
 
     local legacy = mgm:FindFirstChild("GameSpeedButton" .. tostring(idx), true)
     if legacy then
-        return legacy:IsA("GuiButton") and legacy or legacy:FindFirstChildWhichIsA("GuiButton", true)
+        local b = legacy:IsA("GuiButton") and legacy or legacy:FindFirstChildWhichIsA("GuiButton", true)
+        return b, legacy
     end
-    return nil
+    return nil, nil
+end
+
+local function isSpeedSlotLocked(btn, slot)
+    if btn then
+        local l = btn:FindFirstChild("Lock", true)
+        if l and l:IsA("GuiObject") and l.Visible then return true end
+    end
+    if slot and slot ~= btn then
+        local l = slot:FindFirstChild("Lock", true)
+        if l and l:IsA("GuiObject") and l.Visible then return true end
+    end
+    return false
 end
 
 local function applySpeedAndSkip()
@@ -1915,16 +2315,16 @@ local function applySpeedAndSkip()
         local baseSpeed = rawSpeed - santaBonus
         local alreadyActive = (wanted == 1 and baseSpeed <= 1.05)
             or (wanted == 1.5 and baseSpeed > 1.05 and baseSpeed <= 1.55)
-            or (wanted == 2 and baseSpeed > 1.55)
+            or (wanted == 2 and baseSpeed > 1.55 and baseSpeed <= 2.5)
+            or (wanted == 3 and baseSpeed > 2.5)
 
         if wanted and not alreadyActive then
-            local btn = findSpeedButton(mgm, wanted)
+            local btn, slot = findSpeedButton(mgm, wanted)
             if btn then
-                local lock = btn:FindFirstChild("Lock", true)
-                if lock and lock:IsA("GuiObject") and lock.Visible then
+                if isSpeedSlotLocked(btn, slot) then
                     if not Hub.SpeedLockWarned then
                         Hub.SpeedLockWarned = true
-                        addLog(string.format("%s locked (missing 2xSpeed gamepass) — skipping.", tostring(Config.TargetSpeed)))
+                        addLog(string.format("%s locked (missing gamepass) — skipping.", tostring(Config.TargetSpeed)))
                     end
                 else
                     Hub.LastSpeedClickAt = now
@@ -2711,6 +3111,37 @@ addCheckRow(MOpts, "Append on Record", Config.AppendOnRecord, function(s)
     Config.AppendOnRecord = (s == true); saveConfig()
     addLog("Append on Record -> " .. (Config.AppendOnRecord and "ON" or "OFF"))
 end, C.Sub)
+addCheckRow(MOpts, "Ignore Kills (Rec)", Config.IgnoreEnemyKillsOnRecord, function(s)
+    Config.IgnoreEnemyKillsOnRecord = (s == true); saveConfig()
+    addLog("Ignore Kills (Rec) -> " .. (Config.IgnoreEnemyKillsOnRecord and "ON" or "OFF"))
+end, C.Green)
+addCheckRow(MOpts, "Auto Rebuild Killed", Config.AutoRebuildKilled, function(s)
+    Config.AutoRebuildKilled = (s == true); saveConfig()
+    addLog("Auto Rebuild Killed -> " .. (Config.AutoRebuildKilled and "ON" or "OFF"))
+end, C.Green)
+addCycleRow(MOpts, "Rebuild Mode", REBUILD_LEVEL_MODES, Config.RebuildLevelMode, function(v)
+    Config.RebuildLevelMode = v; saveConfig()
+    addLog("Rebuild Mode -> " .. v)
+end)
+addCycleRow(MOpts, "Rebuild Priority", REBUILD_PRIORITIES, Config.RebuildPriority, function(v)
+    Config.RebuildPriority = v; saveConfig()
+    addLog("Rebuild Priority -> " .. v)
+end)
+addStepperRow(MOpts, "Anti-Burn Delay", 0.0, 15.0, 1.0, Config.RebuildCooldownSec, function(v)
+    return string.format("%.0fs", v)
+end, function(v)
+    Config.RebuildCooldownSec = v; saveConfig()
+end)
+local RebuildStatusLbl = Instance.new("TextLabel")
+RebuildStatusLbl.Size = UDim2.new(1, 0, 0, 18)
+RebuildStatusLbl.BackgroundColor3 = C.Bg
+RebuildStatusLbl.Font = Enum.Font.GothamMedium
+RebuildStatusLbl.TextSize = 10
+RebuildStatusLbl.TextColor3 = C.Sub
+RebuildStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+RebuildStatusLbl.Text = "  Rebuilt: 0  ·  Queued: 0"
+RebuildStatusLbl.Parent = MOpts
+addCorner(RebuildStatusLbl, 4)
 
 local UActions = createCard(MacroPage, "Quick Units")
 local QRow = Instance.new("Frame")
@@ -2850,7 +3281,11 @@ end))
 
 local SpeedCard = createCard(MatchPage, "Speed & Waves")
 addCycleRow(SpeedCard, "Speed", SPEED_OPTIONS, Config.TargetSpeed, function(v)
-    Config.TargetSpeed = v; saveConfig()
+    Config.TargetSpeed = v
+    Hub.SpeedLockWarned = false
+    Hub.LastSpeedClickAt = 0
+    saveConfig()
+    addLog("Speed -> " .. v)
 end)
 addCheckRow(SpeedCard, "Auto Skip Waves", Config.AutoSkipWaves, function(s)
     Config.AutoSkipWaves = s; saveConfig()
@@ -3201,6 +3636,10 @@ function UI.RefreshAll()
             AbilityStatusLbl.Text = string.format("  Ready: %d/%d | Used: %d", readyAb, totalAb, usedAb)
         end
     end
+    if RebuildStatusLbl then
+        RebuildStatusLbl.Text = string.format("  Rebuilt: %d  ·  Queued: %d%s", Hub.SessionRebuilds or 0, #Hub.RebuildQueue, Hub.Rebuilding and " (working)" or "")
+        RebuildStatusLbl.TextColor3 = Hub.Rebuilding and C.Amber or (#Hub.RebuildQueue > 0 and C.Red or C.Sub)
+    end
 end
 
 switchTab("Macro")
@@ -3323,6 +3762,8 @@ spawnTracked(function()
                     table.clear(Hub.AbilityCooldowns)
                     table.clear(Hub.GlobalAbilityCooldowns)
                     table.clear(Hub.RecentSoldEvents)
+                    clearRebuildState()
+                    Hub.SessionRebuilds = 0
                     Hub.AbilitiesUsed = 0
                     Hub.Display.AbilitiesUsed = 0
                     addLog("Round reset — ready.")
@@ -3348,6 +3789,10 @@ spawnTracked(function()
 
             if activeNow then
                 pcall(tickAutoAbilities)
+                -- Post-macro protection: keep rebuilding killed towers even after all macro steps finish
+                if Config.AutoRebuildKilled and not Hub.Playing and not Hub.Recording and #Hub.RebuildQueue > 0 and not Hub.Rebuilding then
+                    pcall(processRebuildQueue, nil)
+                end
             end
 
             prevWave = d.Wave
