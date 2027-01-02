@@ -270,7 +270,7 @@ local function safeRequire(inst)
     return ok and mod or nil
 end
 
-local UnitsModule, AbilitiesModule, UIRendering, UnitRendering, ClientBindablesModule
+local UnitsModule, AbilitiesModule, UIRendering, UnitRendering, ClientBindablesModule, SharedUnitMethodsModule
 local PlaceUnitRF, UpgradeUnitRF, DeleteUnitRF, ChangeTargetRF, UseAbilityRF
 local UnitPlacedRE, UnitUpgradedRE, UnitSoldRE, TargetChangedRE, AbilityUsedRE
 local ReturnLobbyRE
@@ -280,7 +280,7 @@ local lastDepsScanAt = 0
 local function resolveDeps(maxWaitSec)
     local now = os.clock()
     if (maxWaitSec or 0) <= 0 then
-        local allReady = UnitsModule and AbilitiesModule and UnitRendering and ClientBindablesModule
+        local allReady = UnitsModule and AbilitiesModule and UnitRendering and ClientBindablesModule and SharedUnitMethodsModule
             and PlaceUnitRF and UpgradeUnitRF and DeleteUnitRF and ChangeTargetRF and UseAbilityRF
             and UnitPlacedRE and UnitUpgradedRE and UnitSoldRE and TargetChangedRE and AbilityUsedRE
             and ReturnLobbyRE
@@ -313,6 +313,9 @@ local function resolveDeps(maxWaitSec)
         end
         if not ClientBindablesModule and src then
             ClientBindablesModule = safeRequire(src:FindFirstChild("ClientBindables"))
+        end
+        if not SharedUnitMethodsModule and src then
+            SharedUnitMethodsModule = safeRequire(src:FindFirstChild("SharedUnitMethods"))
         end
 
         if pkgs and pkgs:FindFirstChild("_Index") then
@@ -386,6 +389,7 @@ local Hub = {
     StepIdToLevel = {},
     StepIdToUnitName = {},
     UIDToInfo = {},
+    AllPlacedPositions = {},
     UnitSnapshots = {},
     RebuildQueue = {},
     RebuildPending = {},
@@ -460,7 +464,8 @@ local Config = {
     TimingMode = "Cash / Timing Sell",
     AutoPlayMacro = false,
     AppendOnRecord = false,
-    AllowNearbyFallback = false,
+    AllowNearbyFallback = true,
+    SkipIfCantPlace = true,
     SkipMissingUnits = false,
     AutoRebuildKilled = true,
     RebuildLevelMode = "Restore Exact Level",
@@ -488,7 +493,7 @@ local function loadConfig()
     if type(s.TimingMode) == "string" and table.find(TIMING_MODES, s.TimingMode) then
         Config.TimingMode = s.TimingMode
     end
-    for _, k in ipairs({ "AutoPlayMacro", "AppendOnRecord", "AllowNearbyFallback", "SkipMissingUnits", "AutoRebuildKilled", "IgnoreEnemyKillsOnRecord", "AutoReplay", "AutoSkipWaves", "AutoAbilities", "SkipPositionalAbilities", "AntiAFK" }) do
+    for _, k in ipairs({ "AutoPlayMacro", "AppendOnRecord", "AllowNearbyFallback", "SkipIfCantPlace", "SkipMissingUnits", "AutoRebuildKilled", "IgnoreEnemyKillsOnRecord", "AutoReplay", "AutoSkipWaves", "AutoAbilities", "SkipPositionalAbilities", "AntiAFK" }) do
         if type(s[k]) == "boolean" then Config[k] = s[k] end
     end
     if type(s.RebuildLevelMode) == "string" and table.find(REBUILD_LEVEL_MODES, s.RebuildLevelMode) then
@@ -815,28 +820,114 @@ local function resolveTargetPos(step)
     return nil
 end
 
--- Optional Nearby / PlaceAreas fallback (pre-allocated RaycastParams)
+-- Smart Validated Nearby Placement Spiral (uses game's exact NoPlace / GroundCanPlace / AirCanPlace / PlaceRadius spacing)
 local areaRayParams = RaycastParams.new()
 areaRayParams.FilterType = Enum.RaycastFilterType.Include
 local areaFilterTemp = {}
-local FALLBACK_RADII = { 2.0, 4.0, 6.5, 9.5, 13.0 }
+local FALLBACK_RADII = { 1.5, 2.5, 3.5, 4.8, 6.2, 7.8, 9.6, 11.8, 14.5, 17.5, 21.0, 25.0 }
 
-local function findNearbyPlacePos(desiredPos)
+local function getUnitPlaceProps(uId)
+    local def = UnitsModule and UnitsModule[uId]
+    local radius = (type(def) == "table" and tonumber(def.PlaceRadius)) or 1.5
+    local uType = (type(def) == "table" and tostring(def.Type or "Ground")) or "Ground"
+    return radius, uType
+end
+
+local function isPointInPartVol(pt, cf, sz)
+    local localPt = cf:PointToObjectSpace(pt)
+    return localPt.X >= -sz.X * 0.5 and localPt.X <= sz.X * 0.5
+        and localPt.Y >= -sz.Y * 0.5 and localPt.Y <= sz.Y * 0.5
+        and localPt.Z >= -sz.Z * 0.5 and localPt.Z <= sz.Z * 0.5
+end
+
+local function isPointTooCloseToFailed(pos, failedPoints)
+    if not failedPoints then return false end
+    for _, fp in ipairs(failedPoints) do
+        local dx = pos.X - fp.X
+        local dz = pos.Z - fp.Z
+        if (dx * dx + dz * dz) < 1.25 then
+            return true
+        end
+    end
+    return false
+end
+
+local function isPointClearOfUnits(pos, myRadius)
+    local ringMult = (SharedUnitMethodsModule and tonumber(SharedUnitMethodsModule.PlacementRingMultiplier)) or 3
+    for _, other in pairs(Hub.AllPlacedPositions) do
+        if other and other.pos then
+            local minDist = ((myRadius + (other.radius or 1.5)) * ringMult * 0.5) + 0.15
+            local d = (other.pos - pos).Magnitude
+            if d < minDist then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+local function findNearbyPlacePos(desiredPos, uId, failedPoints)
     local map = workspace:FindFirstChild("Map")
-    local pa = map and map:FindFirstChild("PlaceAreas")
-    if not pa then return nil end
+    if not map then return nil end
+
+    local myRadius, uType = getUnitPlaceProps(uId)
+    local placeTag = (uType == "Air") and "AirCanPlace" or "GroundCanPlace"
+    local cs = game:GetService("CollectionService")
+
+    -- Collect valid placement parts ONLY inside the active workspace.Map (ignores ReplicatedStorage templates!)
     table.clear(areaFilterTemp)
-    table.insert(areaFilterTemp, pa)
+    for _, inst in ipairs(cs:GetTagged(placeTag)) do
+        if inst:IsA("BasePart") and inst:IsDescendantOf(map) then
+            table.insert(areaFilterTemp, inst)
+        end
+    end
+    if #areaFilterTemp == 0 then
+        local pa = map:FindFirstChild("PlaceAreas")
+        if pa then
+            table.insert(areaFilterTemp, pa)
+        end
+    end
+    if #areaFilterTemp == 0 then
+        return nil
+    end
     areaRayParams.FilterDescendantsInstances = areaFilterTemp
 
+    -- Collect NoPlace volumes inside active map (or within 60 studs of desiredPos)
+    local noPlaceParts = {}
+    for _, np in ipairs(cs:GetTagged("NoPlace")) do
+        if np:IsA("BasePart") and (np:IsDescendantOf(map) or (np.Position - desiredPos).Magnitude <= 60) then
+            table.insert(noPlaceParts, np)
+        end
+    end
+
+    local function isCandidateValid(cand)
+        if isPointTooCloseToFailed(cand, failedPoints) then
+            return false
+        end
+        local testUp = cand + Vector3.new(0, 0.1, 0)
+        for _, np in ipairs(noPlaceParts) do
+            if isPointInPartVol(testUp, np.CFrame, np.Size) then
+                return false
+            end
+        end
+        return isPointClearOfUnits(cand, myRadius)
+    end
+
+    -- Check raycast straight down at desiredPos itself first (fixes tiny Y-offset misses)
+    local centerHit = workspace:Raycast(Vector3.new(desiredPos.X, desiredPos.Y + 25, desiredPos.Z), Vector3.new(0, -60, 0), areaRayParams)
+    if centerHit and isCandidateValid(centerHit.Position) then
+        return centerHit.Position
+    end
+
+    -- Spiral search closest valid ring first
     for _, rad in ipairs(FALLBACK_RADII) do
-        local steps = math.clamp(math.floor(rad * 2.5), 8, 20)
+        local steps = math.clamp(math.floor(rad * 4), 12, 32)
         for i = 0, steps - 1 do
             local ang = (i / steps) * math.pi * 2
             local cx = desiredPos.X + math.cos(ang) * rad
             local cz = desiredPos.Z + math.sin(ang) * rad
-            local hit = workspace:Raycast(Vector3.new(cx, desiredPos.Y + 20, cz), Vector3.new(0, -50, 0), areaRayParams)
-            if hit then
+            local hit = workspace:Raycast(Vector3.new(cx, desiredPos.Y + 25, cz), Vector3.new(0, -60, 0), areaRayParams)
+            if hit and isCandidateValid(hit.Position) then
                 return hit.Position
             end
         end
@@ -1181,13 +1272,21 @@ local function bindUnitEvents()
     if UnitPlacedRE and UnitPlacedRE:IsA("RemoteEvent") and not Hub.BoundRemotes[UnitPlacedRE] then
         Hub.BoundRemotes[UnitPlacedRE] = true
         trackConn(UnitPlacedRE.OnClientEvent:Connect(function(unitObj, unitIdArg)
-            if not isAlive() or type(unitObj) ~= "table" or not isMyUnit(unitObj) then return end
-            local uid = unitObj.UID
-            local uId = tostring(unitIdArg or unitObj.Name or unitObj.NameID or "")
-            local lvl = tonumber(unitObj.Level) or 1
-            local pos = (typeof(unitObj.CFrame) == "CFrame" and unitObj.CFrame.Position)
+            if not isAlive() or type(unitObj) ~= "table" then return end
+            local uidAny = unitObj.UID
+            local uIdAny = tostring(unitIdArg or unitObj.Name or unitObj.NameID or "")
+            local posAny = (typeof(unitObj.CFrame) == "CFrame" and unitObj.CFrame.Position)
                 or (typeof(unitObj.Position) == "Vector3" and unitObj.Position)
                 or Vector3.zero
+            if uidAny ~= nil then
+                local radAny = getUnitPlaceProps(uIdAny)
+                Hub.AllPlacedPositions[uidAny] = { pos = posAny, radius = radAny }
+            end
+            if not isMyUnit(unitObj) then return end
+            local uid = uidAny
+            local uId = uIdAny
+            local lvl = tonumber(unitObj.Level) or 1
+            local pos = posAny
             local rot = tonumber(unitObj.Rotation) or 0
             local slot = tonumber(unitObj.Slot)
             if not slot then
@@ -1275,6 +1374,7 @@ local function bindUnitEvents()
         Hub.BoundRemotes[UnitSoldRE] = true
         trackConn(UnitSoldRE.OnClientEvent:Connect(function(uid)
             if not isAlive() then return end
+            Hub.AllPlacedPositions[uid] = nil
             local now = os.clock()
             local stepId = Hub.UIDToStepId[uid]
             local info = Hub.UIDToInfo[uid]
@@ -1723,16 +1823,24 @@ local function execPlace(step, token)
     if not basePos then return false, "Invalid coordinates" end
     local rot = tonumber(step.rot) or 0
 
+    local failedPoints = {}
     local attempts = 0
+    local maxAttempts = Config.AllowNearbyFallback and 16 or 3
+    local lastReason = "blocked"
+    local loggedFirstErr = false
+
     while isAlive() and Hub.Playing and Hub.PlayToken == token and not Hub.Display.GameOver do
         attempts = attempts + 1
         local tryPos = basePos
         local tag = "Exact"
-        if attempts > 2 and Config.AllowNearbyFallback then
-            local alt = findNearbyPlacePos(basePos)
+        if attempts > 1 and Config.AllowNearbyFallback then
+            local alt = findNearbyPlacePos(basePos, uId, failedPoints)
             if alt then
                 tryPos = alt
                 tag = "Nearby"
+            elseif attempts > 2 then
+                lastReason = "no free nearby spot"
+                break
             end
         end
 
@@ -1741,9 +1849,12 @@ local function execPlace(step, token)
         Hub.ExpectingSpawnId = uId
         Hub.ExpectingSpawnAt = os.clock()
 
-        local okP, resP = pcall(PlaceUnitRF.InvokeServer, PlaceUnitRF, uId, { Position = tryPos, Rotation = rot }, slot)
+        local okP, resP, resErr = pcall(PlaceUnitRF.InvokeServer, PlaceUnitRF, uId, { Position = tryPos, Rotation = rot }, slot)
         local deadline = os.clock() + 0.75
         while os.clock() < deadline and not Hub.LastSpawnedUID and isAlive() and Hub.Playing and Hub.PlayToken == token do
+            if okP and resP == false and (os.clock() - Hub.ExpectingSpawnAt) >= 0.15 then
+                break -- Server explicitly rejected; don't waste 0.75s waiting for spawn event
+            end
             task.wait(0.05)
         end
         Hub.ExpectingSpawn = false
@@ -1751,6 +1862,8 @@ local function execPlace(step, token)
         local placedUID = Hub.LastSpawnedUID or (okP and (type(resP) == "number" or type(resP) == "string") and resP)
         if placedUID then
             local initLvl = Hub.LastSpawnedLevel or 1
+            local myRad = getUnitPlaceProps(uId)
+            Hub.AllPlacedPositions[placedUID] = Hub.AllPlacedPositions[placedUID] or { pos = tryPos, radius = myRad }
             Hub.UIDToStepId[placedUID] = step.unit
             Hub.StepIdToUID[step.unit] = placedUID
             Hub.StepIdToLevel[step.unit] = initLvl
@@ -1772,7 +1885,39 @@ local function execPlace(step, token)
             addLog(string.format("Placed #%d %s (%s)", tonumber(step.unit) or 0, uId, tag))
             return true
         end
-        task.wait(0.3)
+
+        table.insert(failedPoints, tryPos)
+        if okP and resP == false and type(resErr) == "string" and resErr ~= "" then
+            lastReason = resErr
+        elseif not okP then
+            lastReason = tostring(resP)
+        end
+        if not loggedFirstErr then
+            loggedFirstErr = true
+            addLog(string.format("Place #%d %s failed (%s): %s%s", tonumber(step.unit) or 0, uId, tag, lastReason, Config.AllowNearbyFallback and " — trying nearby..." or ""))
+        end
+
+        local reasonLow = lastReason:lower()
+        if reasonLow:find("limit") or reasonLow:find("max ") or reasonLow:find("cannot place more") or reasonLow:find("too many") then
+            break -- Hard unit cap: trying other spots won't help
+        end
+
+        if attempts >= maxAttempts then
+            if Config.SkipIfCantPlace then
+                break
+            end
+            table.clear(failedPoints)
+            attempts = 0
+            task.wait(1.0)
+        else
+            task.wait(0.15)
+        end
+    end
+
+    if isAlive() and Hub.Playing and Hub.PlayToken == token and not Hub.Display.GameOver and Config.SkipIfCantPlace then
+        Hub.SkippedSteps[step.unit] = true
+        addLog(string.format("Skipped #%d %s (%s)", tonumber(step.unit) or 0, uId, lastReason))
+        return true
     end
     return false, "Cancelled"
 end
@@ -1828,38 +1973,53 @@ local function execRebuildOne(stepId, tokenOrNil)
     end
     if not stillAllowed() then return false end
 
-    -- 2. Re-place at exact saved map-relative position (Nearby fallback if corpse/boss blocks)
+    -- 2. Re-place at exact saved map-relative position (smart validated spiral fallback if blocked)
     local placedUID = nil
+    local failedPoints = {}
     local attempts = 0
     while stillAllowed() and not placedUID do
         attempts = attempts + 1
         local tryPos = basePos
-        if attempts > 2 and Config.AllowNearbyFallback then
-            local alt = findNearbyPlacePos(basePos)
+        if attempts > 1 and Config.AllowNearbyFallback then
+            local alt = findNearbyPlacePos(basePos, uId, failedPoints)
             if alt then tryPos = alt end
         end
         Hub.LastSpawnedUID = nil
         Hub.ExpectingSpawn = true
         Hub.ExpectingSpawnId = uId
         Hub.ExpectingSpawnAt = os.clock()
-        local okP, resP = pcall(PlaceUnitRF.InvokeServer, PlaceUnitRF, uId, { Position = tryPos, Rotation = rot }, slot)
+        local okP, resP, resErr = pcall(PlaceUnitRF.InvokeServer, PlaceUnitRF, uId, { Position = tryPos, Rotation = rot }, slot)
         local dl = os.clock() + 0.75
         while os.clock() < dl and not Hub.LastSpawnedUID and stillAllowed() do
+            if okP and resP == false and (os.clock() - Hub.ExpectingSpawnAt) >= 0.15 then
+                break
+            end
             task.wait(0.05)
         end
         Hub.ExpectingSpawn = false
         placedUID = Hub.LastSpawnedUID or (okP and (type(resP) == "number" or type(resP) == "string") and resP)
         if not placedUID then
-            if attempts >= 8 then
-                snap.rebuildAfterAt = os.clock() + 2.0
+            table.insert(failedPoints, tryPos)
+            if okP and resP == false and type(resErr) == "string" then
+                local rl = resErr:lower()
+                if rl:find("limit") or rl:find("max ") or rl:find("too many") then
+                    addLog(string.format("Rebuild #%d skipped (%s)", stepId, resErr))
+                    removeStepFromRebuildQueue(stepId)
+                    return false
+                end
+            end
+            if attempts >= 12 then
+                snap.rebuildAfterAt = os.clock() + 2.5
                 return false
             end
-            task.wait(0.25)
+            task.wait(0.15)
         end
     end
     if not placedUID then return false end
 
     local initLvl = Hub.LastSpawnedLevel or 1
+    local myRad = getUnitPlaceProps(uId)
+    Hub.AllPlacedPositions[placedUID] = Hub.AllPlacedPositions[placedUID] or { pos = basePos, radius = myRad }
     Hub.UIDToStepId[placedUID] = stepId
     Hub.StepIdToUID[stepId] = placedUID
     Hub.StepIdToLevel[stepId] = initLvl
@@ -3106,7 +3266,12 @@ addCheckRow(MOpts, "Skip Missing Units", Config.SkipMissingUnits, function(s)
 end, C.Accent)
 addCheckRow(MOpts, "Nearby Fallback", Config.AllowNearbyFallback, function(s)
     Config.AllowNearbyFallback = s; saveConfig()
+    addLog("Nearby Fallback -> " .. (s and "ON" or "OFF"))
 end, C.Amber)
+addCheckRow(MOpts, "Skip Unplaceable", Config.SkipIfCantPlace, function(s)
+    Config.SkipIfCantPlace = s; saveConfig()
+    addLog("Skip Unplaceable -> " .. (s and "ON" or "OFF"))
+end, C.Accent)
 addCheckRow(MOpts, "Append on Record", Config.AppendOnRecord, function(s)
     Config.AppendOnRecord = (s == true); saveConfig()
     addLog("Append on Record -> " .. (Config.AppendOnRecord and "ON" or "OFF"))
@@ -3762,6 +3927,7 @@ spawnTracked(function()
                     table.clear(Hub.AbilityCooldowns)
                     table.clear(Hub.GlobalAbilityCooldowns)
                     table.clear(Hub.RecentSoldEvents)
+                    table.clear(Hub.AllPlacedPositions)
                     clearRebuildState()
                     Hub.SessionRebuilds = 0
                     Hub.AbilitiesUsed = 0
